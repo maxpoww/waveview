@@ -1325,6 +1325,27 @@ class CUVTexElement : public IPassElement {
     }
 };
 
+// A CAPTURE is rendered in the screen's WORK buffer and copied as it is into
+// its framebuffer: so that framebuffer must be the work buffer's format and say
+// what its pixels are, as Hyprland's own snapshots do (makeSnapshot). On an HDR
+// screen the work buffer is linear, 16-bit float, 1.0 = 80 nits: an untagged
+// 8-bit capture clipped everything brighter, and drawn back as if sRGB came out
+// posterized and far too bright (Max, 2026-12-03: the overview and spread tiles
+// "all pixeled and super bright"). In SDR this is what it always was: 8-bit,
+// the screen's own sRGB. `false`: no framebuffer (the caller skips).
+static bool prepCapture(const SP<Render::IFramebuffer>& fb, double w, double h, PHLMONITOR m) {
+    const DRMFormat fmt = m && m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888;
+    if (!fb->isAllocated() || fb->m_size != Vector2D(w, h) || fb->m_drmFormat != fmt) {
+        fb->release();
+        if (!fb->alloc((int)w, (int)h, fmt))
+            return false;
+    }
+    // (After alloc: the description lives on the texture, which a new alloc replaces.)
+    if (m)
+        fb->setImageDescription(m->workBufferImageDescription());
+    return true;
+}
+
 // Capture just the wallpaper into g_bgFB: the built-in background plus any
 // background-layer surfaces (hyprpaper etc.), nothing else. This is the single
 // backdrop the whole overview floats over. Must run inside the capture flow
@@ -1332,10 +1353,7 @@ class CUVTexElement : public IPassElement {
 static void captureBackdrop(PHLMONITOR m, const CBox& monbox) {
     if (!g_bgFB)
         g_bgFB = g_pHyprRenderer->createFB("waveview-bg");
-    if (g_bgFB->m_size != monbox.size()) {
-        g_bgFB->release();
-        g_bgFB->alloc(monbox.w, monbox.h, DRM_FORMAT_ABGR8888);
-    }
+    prepCapture(g_bgFB, monbox.w, monbox.h, m);
 
     CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
     g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, g_bgFB);
@@ -1530,14 +1548,13 @@ static void captureWindows(PHLMONITOR m, uint32_t mask = ALL_TILES) {
         bool fresh = (mask & (1u << tile)) != 0;
         if (!cw.fb) {
             cw.fb = g_pHyprRenderer->createFB("waveview-win");
-            cw.fb->alloc(fbw, fbh, DRM_FORMAT_ABGR8888);
+            prepCapture(cw.fb, fbw, fbh, m);
             fresh      = true;
             overlapped = false; // no clean crop to keep — even a mixed one beats a blank
         } else if (overlapped) {
             fresh = false; // hold the last clean crop (size drift bridged by cover-crop)
-        } else if (cw.fb->m_size != Vector2D(fbw, fbh)) {
-            cw.fb->release();
-            cw.fb->alloc(fbw, fbh, DRM_FORMAT_ABGR8888);
+        } else if (cw.fb->m_size != Vector2D(fbw, fbh) || cw.fb->m_drmFormat != (m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888)) {
+            prepCapture(cw.fb, fbw, fbh, m);
             fresh = true;
         }
 
@@ -1809,7 +1826,8 @@ static void captureWorkspacesOn(PHLMONITOR m, uint32_t mask) {
             continue;
         }
         const bool collage = g_tileSpread[i].on;
-        if (!(mask & (1u << i)) && g_tileCaptured[i] && (collage || (fb && fb->m_size == monbox.size())))
+        if (!(mask & (1u << i)) && g_tileCaptured[i] &&
+            (collage || (fb && fb->m_size == monbox.size() && fb->m_drmFormat == (m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888))))
             continue; // not dirty: last photograph stands
         if (collage) {
             // A collage tile is drawn from its SOLOS alone (every window
@@ -1822,10 +1840,7 @@ static void captureWorkspacesOn(PHLMONITOR m, uint32_t mask) {
         } else {
             if (!fb)
                 fb = g_pHyprRenderer->createFB("waveview");
-            if (fb->m_size != monbox.size()) {
-                fb->release();
-                fb->alloc(monbox.w, monbox.h, DRM_FORMAT_ABGR8888);
-            }
+            prepCapture(fb, monbox.w, monbox.h, m);
 
             CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
             g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, fb);
@@ -2143,10 +2158,7 @@ static void endWindowCrop(PHLWINDOW w, const SWindowCrop& c) {
 static void captureSolosForTile(PHLMONITOR m, int tile, const CBox& monbox) {
     if (!g_spreadSrcFB)
         g_spreadSrcFB = g_pHyprRenderer->createFB("waveview-spread-src");
-    if (g_spreadSrcFB->m_size != monbox.size()) {
-        g_spreadSrcFB->release();
-        g_spreadSrcFB->alloc(monbox.w, monbox.h, DRM_FORMAT_ABGR8888);
-    }
+    prepCapture(g_spreadSrcFB, monbox.w, monbox.h, m);
     const double scale = m->m_scale;
     for (auto& [ref, slot] : g_tileSpread[tile].slots) {
         const auto w = ref.lock();
@@ -2194,10 +2206,7 @@ static void captureSolosForTile(PHLMONITOR m, int tile, const CBox& monbox) {
         auto*     sc  = soloFor(w, true);
         if (!sc->fb)
             sc->fb = g_pHyprRenderer->createFB("waveview-solo");
-        if (sc->fb->m_size != Vector2D(fbw, fbh)) {
-            sc->fb->release();
-            sc->fb->alloc(fbw, fbh, DRM_FORMAT_ABGR8888);
-        }
+        prepCapture(sc->fb, fbw, fbh, m);
 
         g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, sc->fb);
         glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
@@ -2291,10 +2300,7 @@ static void captureSpreadTextures(PHLMONITOR m, bool alsoBackdrop) {
 
     if (!g_spreadSrcFB)
         g_spreadSrcFB = g_pHyprRenderer->createFB("waveview-spread-src");
-    if (g_spreadSrcFB->m_size != monbox.size()) {
-        g_spreadSrcFB->release();
-        g_spreadSrcFB->alloc(monbox.w, monbox.h, DRM_FORMAT_ABGR8888);
-    }
+    prepCapture(g_spreadSrcFB, monbox.w, monbox.h, m);
 
     const double scale = m->m_scale;
     for (auto& sw : g_spreadWins) {
@@ -2360,10 +2366,7 @@ static void captureSpreadTextures(PHLMONITOR m, bool alsoBackdrop) {
         const int fbh = std::max(1, (int)std::lround(cb.h * scale));
         if (!sw.fb)
             sw.fb = g_pHyprRenderer->createFB("waveview-spread-win");
-        if (sw.fb->m_size != Vector2D(fbw, fbh)) {
-            sw.fb->release();
-            sw.fb->alloc(fbw, fbh, DRM_FORMAT_ABGR8888);
-        }
+        prepCapture(sw.fb, fbw, fbh, m);
 
         g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, sw.fb);
         glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
@@ -3619,10 +3622,7 @@ static bool snapshotForSlide(PHLMONITOR d) {
     const CBox monbox{0.0, 0.0, d->m_pixelSize.x, d->m_pixelSize.y};
     if (!g_slideFb)
         g_slideFb = g_pHyprRenderer->createFB("waveview-slide");
-    if (g_slideFb->m_size != monbox.size()) {
-        g_slideFb->release();
-        g_slideFb->alloc(monbox.w, monbox.h, DRM_FORMAT_ABGR8888);
-    }
+    prepCapture(g_slideFb, monbox.w, monbox.h, d);
     if (!g_slideFb->isAllocated())
         return false;
     Render::GL::g_pHyprOpenGL->makeEGLCurrent();
@@ -7217,7 +7217,7 @@ static void pushOutDrop() {
 // The desk `ws` (on show on `o`) as a picture: its windows alone, no wallpaper.
 static SP<Render::IFramebuffer> deskPicture(PHLMONITOR o, PHLWORKSPACE ws) {
     auto fb = g_pHyprRenderer->createFB("waveview-push");
-    fb->alloc(o->m_pixelSize.x, o->m_pixelSize.y, DRM_FORMAT_ABGR8888);
+    prepCapture(fb, o->m_pixelSize.x, o->m_pixelSize.y, o);
     if (!fb->isAllocated())
         return nullptr;
     Render::GL::g_pHyprOpenGL->makeEGLCurrent();
@@ -7949,7 +7949,10 @@ static bool blitAndRead(PHLMONITOR m, SP<Render::IFramebuffer> src, SP<Render::I
     const CBox dest{(size - destW) / 2.0, (size - destH) / 2.0, destW, destH};
 
     CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
-    g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, out);
+    // SIMPLE: straight into `out`, converted into what it says it is (sRGB). The
+    // full fake render goes through the screen's work buffer and copies it raw:
+    // on an HDR screen that is linear 16-bit, read back as if sRGB.
+    g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, out, true);
     glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
     glClear(GL_COLOR_BUFFER_BIT);
     Render::GL::CHyprOpenGLImpl::STextureRenderData td;
@@ -8094,7 +8097,11 @@ bool golemSampleWindowTop(PHLWINDOW w, double rows, float out[4]) {
     const double sx = (double)W / rootSize.x, sy = (double)H / rowsL;
 
     CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
-    g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, g_barSampleFB);
+    // SIMPLE: the windows straight into the sRGB framebuffer, converted once. A
+    // full fake render goes through the screen's work buffer and is copied raw,
+    // which on an HDR screen is linear 16-bit read back as sRGB: every title bar
+    // took a wrong colour (2026-12-03).
+    g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, g_barSampleFB, true);
     glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
     glClear(GL_COLOR_BUFFER_BIT);
     // Stacked bottom to top (the walk visits a parent before its children), each
@@ -8264,6 +8271,8 @@ static int captureDeckToDir(const std::string& addrsCsv, int size, double tileAs
         trace("deck-capture: alloc %dx%d failed", size, size);
         return 0;
     }
+    // The picture is sRGB (a PNG): said, so the blit into it converts (blitAndRead).
+    out->setImageDescription(NColorManagement::getDefaultImageDescription());
     // One scratch framebuffer for the whole batch, resized as windows differ.
     auto scratch = g_pHyprRenderer->createFB("waveview-deck-src");
 
@@ -8291,11 +8300,8 @@ static int captureDeckToDir(const std::string& addrsCsv, int size, double tileAs
         const int  ph  = (int)std::round(box.h * m->m_scale);
         if (pw < 1 || ph < 1)
             continue;
-        if (scratch->m_size != Vector2D(pw, ph)) {
-            scratch->release();
-            if (!scratch->alloc(pw, ph, DRM_FORMAT_ABGR8888))
-                continue;
-        }
+        if (!prepCapture(scratch, pw, ph, m))
+            continue;
 
         CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
         g_pHyprRenderer->m_bBlockSurfaceFeedback = true; // a thumbnail must not drive the client's frame clock
@@ -8362,10 +8368,7 @@ static SP<Render::IFramebuffer> captureCardFly(PHLWINDOW w, PHLMONITOR m, CBox& 
     m->m_solitaryClient.reset();
     if (!g_spreadSrcFB)
         g_spreadSrcFB = g_pHyprRenderer->createFB("waveview-spread-src");
-    if (g_spreadSrcFB->m_size != monbox.size()) {
-        g_spreadSrcFB->release();
-        g_spreadSrcFB->alloc(monbox.w, monbox.h, DRM_FORMAT_ABGR8888);
-    }
+    prepCapture(g_spreadSrcFB, monbox.w, monbox.h, m);
 
     const bool covered = w->effectiveAlpha() <= 0.001F; // covered by a fullscreen sibling → render bare, else it is skipped
     CRegion    fakeDamage{0, 0, INT16_MAX, INT16_MAX};
@@ -8390,7 +8393,7 @@ static SP<Render::IFramebuffer> captureCardFly(PHLWINDOW w, PHLMONITOR m, CBox& 
         const int fbw = std::max(1, (int)std::lround(cb.w * m->m_scale));
         const int fbh = std::max(1, (int)std::lround(cb.h * m->m_scale));
         fb            = g_pHyprRenderer->createFB("waveview-minfly");
-        if (fb->alloc(fbw, fbh, DRM_FORMAT_ABGR8888)) {
+        if (prepCapture(fb, fbw, fbh, m)) {
             g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, fb);
             glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -8687,11 +8690,13 @@ static int captureDesksToDir(const std::string& wsCsv, int size, double tileAspe
         trace("desk-capture: alloc %dx%d failed", size, size);
         return 0;
     }
+    // The picture is sRGB (a PNG): said, so the blit into it converts (blitAndRead).
+    out->setImageDescription(NColorManagement::getDefaultImageDescription());
     // One monitor-resolution scratch for the whole batch: every workspace
     // renders at exactly this size, so it is allocated once.
     const CBox monbox{0.0, 0.0, m->m_pixelSize.x, m->m_pixelSize.y};
     auto       scratch = g_pHyprRenderer->createFB("waveview-desk-src");
-    if (!scratch->alloc(monbox.w, monbox.h, DRM_FORMAT_ABGR8888)) {
+    if (!prepCapture(scratch, monbox.w, monbox.h, m)) {
         out->release();
         return 0;
     }
@@ -9286,7 +9291,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.42"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.43"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
