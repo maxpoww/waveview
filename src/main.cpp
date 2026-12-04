@@ -1327,12 +1327,14 @@ class CUVTexElement : public IPassElement {
 
 // A CAPTURE is rendered in the screen's WORK buffer and copied as it is into
 // its framebuffer: so that framebuffer must be the work buffer's format and say
-// what its pixels are, as Hyprland's own snapshots do (makeSnapshot). On an HDR
-// screen the work buffer is linear, 16-bit float, 1.0 = 80 nits: an untagged
-// 8-bit capture clipped everything brighter, and drawn back as if sRGB came out
+// what its pixels are, as Hyprland's own snapshots do (makeSnapshot). An HDR
+// screen's work buffer is 16-bit float (stock Hyprland: linear light, 1.0 = 80
+// nits; Standard's: sRGB-encoded, its SDR white at 1.0): an untagged 8-bit
+// capture clipped everything brighter and, drawn back as if sRGB, came out
 // posterized and far too bright (Max, 2026-12-03: the overview and spread tiles
-// "all pixeled and super bright"). In SDR this is what it always was: 8-bit,
-// the screen's own sRGB. `false`: no framebuffer (the caller skips).
+// "all pixeled and super bright"). Taking the format and the description from
+// the screen keeps the copy exact either way. In SDR it is what it always was:
+// 8-bit, the screen's own sRGB. `false`: no framebuffer (the caller skips).
 static bool prepCapture(const SP<Render::IFramebuffer>& fb, double w, double h, PHLMONITOR m) {
     const DRMFormat fmt = m && m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888;
     if (!fb->isAllocated() || fb->m_size != Vector2D(w, h) || fb->m_drmFormat != fmt) {
