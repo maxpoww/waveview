@@ -88,7 +88,11 @@ inline constexpr int GOLEM_BUTTONS_LEFT = 7;
 ///
 /// The BUTTONS are deliberately outside this: they carry their own colours at
 /// full strength (`renderBarButtons`), because they are what the hand aims at.
-inline constexpr float GOLEM_FLOAT_ALPHA = 0.78F;
+///
+/// .78 → **.80**: the standard's `glass-surface` (design standard 0.1, D9 —
+/// three glass materials by function; .80 is the lowest opacity at which
+/// secondary text keeps 4.5:1 over a white wallpaper).
+inline constexpr float GOLEM_FLOAT_ALPHA = 0.80F;
 
 // ──────────────── The bar's colour: the window's own ────────────────
 //
@@ -135,10 +139,14 @@ inline constexpr float GOLEM_BRIGHT_LUMA = 0.179F;
 /// constant and drew the strip at 0.95², a shade darker over any backdrop:
 /// Max, 2026-09-26, *"its not the same color. is super close but its not"* —
 /// 119 on screen for a grey the content showed at 125.)
-/// How much an unfocused window is dimmed (`decoration:dim_strength`): the
-/// strip dims by the same amount, so it stays one thing with the content
-/// when the focus leaves.
-inline constexpr float GOLEM_DIM_INACTIVE = 0.30F;
+/// How much an unfocused window is dimmed: the strip dims by the same amount,
+/// so it stays one thing with the content when the focus leaves. READ from
+/// Hyprland — `decoration:dim_strength` while `decoration:dim_inactive` is on,
+/// else 0 — so there is ONE value, the compositor's (design standard 0.1,
+/// D10: `dim-unfocused`, 0 by default; the system sets the dimming off). It
+/// was a copy, 0.30, while the config said 0.25. Defined in main.cpp, next to
+/// `borderGradient`: the guarded config read needs that file's privates hack.
+float golemDimInactive();
 
 /// How far the `i`th button's left edge sits from the bar's left edge, at
 /// `scale`. **The buttons live at the LEFT** (Max, 2026-09-13: *"move the
@@ -213,14 +221,24 @@ inline float golemButtonY(float barHeight, float border, float buttonSize) {
 }
 
 /// The family the title and the button glyphs are set in — the shell's own
-/// font rather than the compositor's default.
-inline constexpr const char* GOLEM_BAR_FONT = "Sans";
+/// font rather than the compositor's default. **Inter** (design standard 0.1,
+/// D2); a Pango family LIST, so a system without Inter falls back to the
+/// generic sans instead of whatever fontconfig guesses.
+inline constexpr const char* GOLEM_BAR_FONT = "Inter, Sans";
 
-/// Title text size (pt at scale 1). The title is back on the bar and CENTRED
-/// (Max, 2026-09-15: *"put the title on the title bar, on the center"*) after
-/// a spell away earlier the same day — and its old seat was the LEFT, so the
-/// centring is new, not restored. 14 → 16 (*"bigger text"*) → **15**.
-inline constexpr int GOLEM_TITLE_SIZE = 15;
+/// Title text size in PIXELS at scale 1 — Hyprland's `renderText` sets it with
+/// `pango_font_description_set_absolute_size(size * PANGO_SCALE)` on a device-
+/// pixel surface, so the old "Sans 15" was 15 px, not 15 pt. The title is back
+/// on the bar and CENTRED (Max, 2026-09-15: *"put the title on the title bar,
+/// on the center"*) after a spell away earlier the same day — and its old seat
+/// was the LEFT, so the centring is new, not restored. 14 → 16 (*"bigger
+/// text"*) → 15 → **13**: the standard's `body-strong` (13 px, weight 600 —
+/// design standard 0.1, D3: "the title of a window"). Still centred in the
+/// bar: the title box is placed from the texture's own size.
+inline constexpr int GOLEM_TITLE_SIZE = 13;
+/// The title's weight (Pango: 600 = semibold) — `body-strong`. The standard's
+/// only emphasis is this weight (D2: 400 and 600, no bold, no italics).
+inline constexpr int GOLEM_TITLE_WEIGHT = 600;
 
 /// A FONT glyph's point size as a fraction of the disc (the ×): 0.62 read
 /// small once the discs settled at 16 (Max, 2026-09-26: *"make the icon on
@@ -474,17 +492,20 @@ inline SGolemBarZone golemBareZone(const Vector2D& p, double winWidth) {
     return {};
 }
 
-/// THE HAIRLINE: a faint light border around the whole card — bar and
-/// content as one rounded shape — the same one Beam (the browser) wears
-/// (Max, 2026-09-27: *"i want a border around the floating windows (the same
-/// border that beam (the browser) have"*). Beam's values exactly:
-/// ~9% white focused, ~4% unfocused, 1 logical px (2 device px at Golem's
-/// 1.6×). Drawn by the bar with the compositor's own border shader around
-/// the card box, because a Hyprland border wraps only the content and would
-/// cut a line across the seam.
-inline constexpr uint64_t GOLEM_CARD_HAIRLINE_FOCUSED   = 0x16FFFFFFULL;
-inline constexpr uint64_t GOLEM_CARD_HAIRLINE_UNFOCUSED = 0x0BFFFFFFULL;
-inline constexpr int      GOLEM_CARD_HAIRLINE_PX        = 1;
+/// THE HAIRLINE: a faint border around the whole card — bar and content as
+/// one rounded shape (Max, 2026-09-27: *"i want a border around the floating
+/// windows (the same border that beam (the browser) have"*). 1 logical px (2
+/// device px at Golem's 1.6×). Drawn by the bar with the compositor's own
+/// border shader around the card box, because a Hyprland border wraps only
+/// the content and would cut a line across the seam.
+///
+/// Its colour is the standard's `line` (design standard 0.1, D5 + D12): the
+/// bar's ink at 12 % — white on a dark strip, black on a light one, by the
+/// strip's own light/dark judgement (`inkOn`) — and the same with or without
+/// focus. It was Beam's fixed white, ~9 % focused / ~4 % unfocused, which
+/// vanished on a light window.
+inline constexpr float GOLEM_CARD_HAIRLINE_A  = 0.12F;
+inline constexpr int   GOLEM_CARD_HAIRLINE_PX = 1;
 
 /// How far a hovered button's disc lifts toward white, 0..1. Strong enough to
 /// answer the hand at a glance, weak enough that the disc keeps its identity —
@@ -596,10 +617,14 @@ class CGolemBar : public IHyprWindowDecoration {
 
     /// The centred title texture, and the state it was rendered from: the
     /// title, the ink it was set in, and the bar width that capped it. Any of
-    /// the three changing re-renders it; nothing else does.
+    /// the three changing re-renders it; nothing else does. `m_lastInk` is
+    /// the bar's ink (the glyphs, the arrows, the pin use it); the title is
+    /// set in `m_lastTitleInk` — the same ink, or `ink-secondary` while the
+    /// window has no focus (D10).
     SP<Render::ITexture> m_pTextTex;
     std::string          m_szLastTitle;
-    CHyprColor           m_lastInk  = CHyprColor{0ULL};
+    CHyprColor           m_lastInk      = CHyprColor{0ULL};
+    CHyprColor           m_lastTitleInk = CHyprColor{0ULL};
     int                  m_lastBarW = -1;
     int                  m_lastNavCount = 2; // the nav squares the title made room for (the translate one comes and goes)
 

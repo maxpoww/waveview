@@ -46,6 +46,7 @@
 #include <hyprland/src/managers/XWaylandManager.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/managers/animation/DesktopAnimationManager.hpp>
+#include <hyprland/src/managers/animation/AnimationManager.hpp> // g_pAnimationManager: the windows' `easy` spring (syncEasySpring)
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopTimer.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
@@ -105,9 +106,16 @@ static constexpr double DSN_SPREAD_GAP    = 24.0;
 static constexpr double DSN_SPREAD_MARGIN = 16.0;
 static constexpr double DSN_OUTER      = 35.0; // side + bottom margins
 static constexpr double DSN_TOP_GAP    = 12.0; // below the bar
-static constexpr double DSN_TILE_ROUND = 28.0; // hover/drop frame corners
-static constexpr double DSN_WIN_ROUND  = 20.0; // window mini corners
+// Corners: the overview's own radii are gone — the minis (and the drag ghost,
+// the rings, the minimize's flight) wear THE WINDOWS' CURVE, read from
+// Hyprland (`windowCurve()`, below; design standard 0.1, D1: everything big
+// and loose wears the window's curve). They were 20 (minis) and 28 (a tile
+// "hover/drop frame" constant no frame used any more).
 static constexpr double DSN_WIN_GAP    = 0.028; // in-tile gap, fraction of tile
+// The family the overview's words are set in — the standard's sans (design
+// standard 0.1, D2), the same list as the title bars' `GOLEM_BAR_FONT`: a
+// system without Inter falls back to the generic sans.
+static constexpr const char* DSN_FONT = "Inter, Sans";
 // Overview borders mirror the DESKTOP's window borders — same thickness on
 // every window regardless of its size, per Max. The desktop's border is no
 // longer a fixed amber: waverunner pushes `general:col.active_border` as a
@@ -116,8 +124,14 @@ static constexpr double DSN_WIN_GAP    = 0.028; // in-tile gap, fraction of tile
 // can never drift (Max, 2026-09-11: "the overview tiles border ... match
 // dynamically too"). The constant stays as the fallback for a compositor
 // whose config read fails.
-static constexpr double     DSN_BORDER_W = 3.0; // logical, scaled at use
-static const CHyprColor     DSN_BORDER_COL{1.0, 0.745, 0.596, 1.0};   // #ffbe98
+// 3 → **2**: the standard's `stroke-focus` (design standard 0.1, D12 — the
+// focused window's border is 2 px; the desktop's goes 3 → 2 with it).
+static constexpr double     DSN_BORDER_W = 2.0; // logical, scaled at use
+// STANDARD'S OWN DEFAULT ACCENT, #ffbe98 (the Standard palette's dark accent,
+// the standard's `accent` token) — used ONLY as the fallback when the live
+// border gradient cannot be read (design standard 0.1, D6: one accent, the
+// palette's; the fallbacks read Standard's default). Never drawn otherwise.
+static const CHyprColor     STANDARD_DEFAULT_ACCENT{1.0, 0.745, 0.596, 1.0}; // #ffbe98
 
 // The compositor's LIVE active-border gradient — the very object the desktop
 // draws its own window borders from (Window.cpp reads it exactly this way),
@@ -125,7 +139,7 @@ static const CHyprColor     DSN_BORDER_COL{1.0, 0.745, 0.596, 1.0};   // #ffbe98
 // free, including whatever waverunner pushed a moment ago.
 //
 // nullptr whenever the value is missing, is not a gradient, or carries no
-// colours; callers then fall back to the flat DSN_BORDER_COL. This runs
+// colours; callers then fall back to the flat STANDARD_DEFAULT_ACCENT. This runs
 // inside the render hook, where a wrong colour is cosmetic but a null deref
 // ends the session — hence a check at every step rather than a bare cast.
 // Not static: Golem's titlebars (src/hyprbars/) read it too, to tint a
@@ -143,6 +157,46 @@ Config::CGradientValueData* borderGradient(bool active) {
         return nullptr;
     auto* const grad = static_cast<Config::CGradientValueData*>(v);
     return grad->m_colors.empty() ? nullptr : grad;
+}
+
+// A plain option of Hyprland's, or `fallback` when it cannot be read — the
+// same guard as above: CConfigValue's operator* dereferences m_p
+// unconditionally (it is protected, hence here, behind the hack).
+template <typename T>
+static T configOr(const CConfigValue<T>& v, T fallback) {
+    if (!v.good() || !v.m_p)
+        return fallback;
+    return *v;
+}
+
+// THE WINDOWS' CURVE, from Hyprland's own config — ONE source (design
+// standard 0.1, D1; today `decoration.rounding` 14 at `rounding_power` 3).
+// Worked out exactly as CWindow::rounding() / roundingPower() do: the radius
+// is the rounding scaled by power/2 ("perceived roundness consistent" — 14 at
+// power 3 draws as a 21 px superellipse), the power clamped to 1..10. In
+// LOGICAL px; the square-corners switch is applied where corners are drawn
+// (`fitRound`, and the minimize's flight).
+struct SWindowCurve {
+    double radius = 0.0;
+    float  power  = 2.0f;
+};
+static SWindowCurve windowCurve() {
+    static CConfigValue<Config::INTEGER> s_rounding("decoration:rounding");
+    static CConfigValue<Config::FLOAT>   s_power("decoration:rounding_power");
+    const float                          raw = configOr<Config::FLOAT>(s_power, 2.0f);
+    return {(double)configOr<Config::INTEGER>(s_rounding, 0) * (raw / 2.0), std::clamp(raw, 1.0f, 10.0f)};
+}
+
+// How much Hyprland dims an unfocused window's content: `dim_strength` while
+// `dim_inactive` is on, else 0 — what Window.cpp itself applies. The title
+// bars' unfocused strip follows it (golemBar.hpp declares it), so the dim has
+// ONE value, the compositor's (design standard 0.1, D10: `dim-unfocused`).
+float golemDimInactive() {
+    static CConfigValue<Config::INTEGER> s_on("decoration:dim_inactive");
+    static CConfigValue<Config::FLOAT>   s_strength("decoration:dim_strength");
+    if (!configOr<Config::INTEGER>(s_on, 0))
+        return 0.0f;
+    return std::clamp(configOr<Config::FLOAT>(s_strength, 0.0f), 0.0f, 1.0f);
 }
 
 
@@ -581,7 +635,9 @@ enum eEdgeHold : uint8_t {
 };
 static eEdgeHold        g_edgeHold = EDGE_NONE;
 static Time::steady_tp  g_edgeHoldSince{};
-static constexpr auto   EDGE_HOLD    = std::chrono::milliseconds(450);
+// 450 → **300 ms**: the standard's `delay-intent` (design standard 0.1, D14 —
+// the wait before something opens because the pointer rested on it).
+static constexpr auto   EDGE_HOLD    = std::chrono::milliseconds(300);
 static constexpr double EDGE_HOLD_PX = 2.0; // logical px from the screen's edge
 static bool             tickEdgeHold();
 // Wall-clock dt of the current frame (set in onRender), for the preview glide.
@@ -895,17 +951,27 @@ static double mix(double a, double b, double t) {
 // hand-tuned curves that preceded the spring, and the A/B switch between them,
 // were removed at the graduation (the last commit carrying them: ccca877).
 //
-// The windows' `easy` spring, time-scaled 0.85⁴·0.9 from the original
-// 71.2633/15.8273644 (same shape, faster). hyprland.lua carries the SAME
-// numbers — keep them equal, or the map and the windows stop sharing physics.
-static constexpr float SPRING_K = 322.8714f, SPRING_C = 33.6891f;
-static constexpr int   SPRING_N = 512;
+// THE WINDOWS' `easy` SPRING IS READ FROM HYPRLAND (design standard 0.1, D13:
+// one window spring, defined once — in Golem's
+// system/home/hypr/standard/animations.lua, `hl.curve("easy", …)`):
+// `syncEasySpring()` (below) asks the compositor's animation manager for it
+// where a motion starts and rebuilds every table here when it changed, so the
+// map and the windows can no longer drift apart. EASY_FALLBACK is used only
+// until a spring named "easy" exists — it equals that file's values today
+// (0.85⁴·0.9 the time of 71.2633/15.8273644, same shape).
+struct SSpring {
+    float k, c, m; // stiffness, dampening, mass
+};
+static constexpr SSpring EASY_FALLBACK{322.8714f, 33.6891f, 1.0f};
+static SSpring           g_easy = EASY_FALLBACK; // the one the tables below were built from
+static constexpr int     SPRING_N = 512;
 struct SSpringTable {
     float  v[SPRING_N + 1];
     float  seconds;
-    explicit SSpringTable(float reach, float timeScale = 1.0f) {
-        // A time scale < 1 is the same spring, faster: k/s², c/s.
-        const float SPRING_K = ::SPRING_K / (timeScale * timeScale), SPRING_C = ::SPRING_C / timeScale;
+    explicit SSpringTable(float reach, float timeScale = 1.0f, const SSpring& s = g_easy) {
+        // A time scale < 1 is the same spring, faster: k/s², c/s. The mass
+        // divides both, as in any spring (a = (−k·x − c·v)/m; Golem's is 1).
+        const float SPRING_K = s.k / (s.m * timeScale * timeScale), SPRING_C = s.c / (s.m * timeScale);
         // Pass 1: find where the response reaches `reach`.
         const float h = 1.0f / 240.0f;
         float       x = 0.f, vel = 0.f, t = 0.f;
@@ -939,8 +1005,10 @@ struct SSpringTable {
 // arrive at ~37% of average speed and simply stop. **The landing's dial**
 // (higher = softer landing, lower = harder stop).
 static constexpr float    LAND_REACH = 0.9f; // 0.99/0.97 → 0.9
-static const SSpringTable g_springTable{LAND_REACH};
-static const float        MOTION_SECONDS = g_springTable.seconds;
+// (The tables and their durations are NOT const: `syncEasySpring` rebuilds
+// them when Hyprland's `easy` spring changes.)
+static SSpringTable       g_springTable{LAND_REACH};
+static float              MOTION_SECONDS = g_springTable.seconds;
 // THE SPREAD'S CUT: the same spring, truncated at 97% instead of 99% — same
 // start, ~25% less tail. The spread is the one motion played at FULL SIZE, so
 // the spring's soft settle there is big windows creeping the last few cm, and
@@ -950,25 +1018,25 @@ static const float        MOTION_SECONDS = g_springTable.seconds;
 // starting with spread, make spread out and in snappier"*): its own time
 // scale on top of the shared spring. **The spread's dial.**
 static constexpr float    SPREAD_TIME_SCALE = 0.7f; // 1.0 → 0.8 → 0.68 → 0.58 → 0.5 → 0.43 → (slow-motion fix) 0.55 → 0.7
-static const SSpringTable g_springTableSpread{LAND_REACH, SPREAD_TIME_SCALE};
+static SSpringTable       g_springTableSpread{LAND_REACH, SPREAD_TIME_SCALE};
 // THE OVERVIEW OPEN's own dial (Max, 2026-09-25, tuning one by one: *"now make
 // overview open snappier"*) — both its acts (the reveal in the tile, the zoom
 // out) and from the stage too; the closes keep the shared spring.
 static constexpr float    OPEN_TIME_SCALE = 1.0f; // 1.0 → 0.8 → 0.68 → 0.58 → 0.5 → (slow-motion fix) 0.65 → 0.82 → 1.0
-static const SSpringTable g_springTableOpen{LAND_REACH, OPEN_TIME_SCALE};
-static const float        OPEN_SECONDS = g_springTableOpen.seconds;
+static SSpringTable       g_springTableOpen{LAND_REACH, OPEN_TIME_SCALE};
+static float              OPEN_SECONDS = g_springTableOpen.seconds;
 // THE MINIMIZE's own dial (Max, 2026-09-26: *"make it softer, it's too
 // snappy"*; he wanted the fly SMOOTHER, not re-built — the re-built v1.33
 // fly was reverted). The restore fly keeps the shared spring.
 static constexpr float    MINIMIZE_TIME_SCALE = 0.95f; // 1.0 → 1.3 → 1.18 → 1.08 → 0.95
-static const SSpringTable g_springTableMin{LAND_REACH, MINIMIZE_TIME_SCALE};
-static const float        MINIMIZE_SECONDS = g_springTableMin.seconds;
+static SSpringTable       g_springTableMin{LAND_REACH, MINIMIZE_TIME_SCALE};
+static float              MINIMIZE_SECONDS = g_springTableMin.seconds;
 // THE RESTORE's own dial (Max, 2026-09-26: *"make restore snappier"*, after
 // first matching it to the minimize).
 static constexpr float    RESTORE_TIME_SCALE = 0.62f; // (minimize's 1.08) → 0.92 → 0.8 → 0.68 → 0.57 → 0.62
-static const SSpringTable g_springTableRestore{LAND_REACH, RESTORE_TIME_SCALE};
-static const float        RESTORE_SECONDS = g_springTableRestore.seconds;
-static const float        SPREAD_SECONDS = g_springTableSpread.seconds;
+static SSpringTable       g_springTableRestore{LAND_REACH, RESTORE_TIME_SCALE};
+static float              RESTORE_SECONDS = g_springTableRestore.seconds;
+static float              SPREAD_SECONDS  = g_springTableSpread.seconds;
 // The spring's shape over normalized time u ∈ [0,1].
 static float springCurve(float u, const SSpringTable& t = g_springTable) {
     u              = std::clamp(u, 0.0f, 1.0f);
@@ -1208,12 +1276,12 @@ static void damageAll() {
     }
 }
 
-static void renderRect(const CBox& box, const CHyprColor& color, int round = 0) {
+static void renderRect(const CBox& box, const CHyprColor& color, int round = 0, float roundingPower = 2.0f) {
     CRectPassElement::SRectData data;
     data.box           = fitBox(g_emitFit, box);
     data.color         = color;
     data.round         = fitRound(g_emitFit, round);
-    data.roundingPower = 2.0f;
+    data.roundingPower = roundingPower;
     g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(data));
 }
 
@@ -1226,8 +1294,8 @@ static void haloAround(PHLMONITOR m, const CBox& box, int round, bool active = t
     auto* const grad = borderGradient(active);
     if (!grad) {
         const double bw = DSN_BORDER_W * m->m_scale;
-        renderRect(CBox{box.x - bw, box.y - bw, box.w + 2.0 * bw, box.h + 2.0 * bw}, DSN_BORDER_COL,
-                   round + (int)std::lround(bw));
+        renderRect(CBox{box.x - bw, box.y - bw, box.w + 2.0 * bw, box.h + 2.0 * bw}, STANDARD_DEFAULT_ACCENT,
+                   round + (int)std::lround(bw), roundingPower);
         return;
     }
     CBorderPassElement::SBorderData bd;
@@ -2454,9 +2522,43 @@ static void finishSpreadClose(bool tellDaemon = true) {
         g_liveTimer->updateTimeout(std::chrono::milliseconds(450));
 }
 
+// THE ONE SPRING (design standard 0.1, D13): re-reads Hyprland's `easy` spring
+// and, when it differs from the one the tables were built from, rebuilds them
+// all. Called where a motion STARTS from rest — the overview's toggle, the
+// spread's open, a minimize or restore fly while no other fly is up — so a
+// config reload that redefines `easy` reaches the next motion, not one in
+// flight. Unchanged, it is two hash lookups. No listener, no timer: nothing
+// outlives a plugin unload.
+static void syncEasySpring() {
+    if (!g_pAnimationManager || !g_pAnimationManager->springExists("easy"))
+        return; // not (yet) defined: keep what the tables have
+    const auto s = g_pAnimationManager->getSpring("easy");
+    if (!s)
+        return;
+    const SSpring e{s->stiffness, s->damping, s->mass};
+    if (!(e.k > 0.0f && e.c > 0.0f && e.m > 0.0f))
+        return;
+    if (e.k == g_easy.k && e.c == g_easy.c && e.m == g_easy.m)
+        return;
+    g_easy               = e;
+    g_springTable        = SSpringTable{LAND_REACH};
+    g_springTableSpread  = SSpringTable{LAND_REACH, SPREAD_TIME_SCALE};
+    g_springTableOpen    = SSpringTable{LAND_REACH, OPEN_TIME_SCALE};
+    g_springTableMin     = SSpringTable{LAND_REACH, MINIMIZE_TIME_SCALE};
+    g_springTableRestore = SSpringTable{LAND_REACH, RESTORE_TIME_SCALE};
+    MOTION_SECONDS       = g_springTable.seconds;
+    SPREAD_SECONDS       = g_springTableSpread.seconds;
+    OPEN_SECONDS         = g_springTableOpen.seconds;
+    MINIMIZE_SECONDS     = g_springTableMin.seconds;
+    RESTORE_SECONDS      = g_springTableRestore.seconds;
+    trace("spring: easy from Hyprland k=%.4f c=%.4f m=%.3f -> motion %.3fs open %.3fs spread %.3fs", e.k, e.c, e.m, MOTION_SECONDS,
+          OPEN_SECONDS, SPREAD_SECONDS);
+}
+
 static void openSpread(PHLMONITOR m) {
     if (g_spreadActive || g_active || g_stageMode || !m)
         return;
+    syncEasySpring();
     const auto pop = spreadPopulation(m);
     // A lone window: only if it is put away (one app's spread shows even one).
     if (pop.empty() || (g_spreadApp.empty() && pop.size() < 2 && !wsNeedsSpread(m)))
@@ -2810,10 +2912,12 @@ static void sendToPage(PHLWINDOW w, int64_t base) {
 }
 
 static SP<Render::ITexture> wordTexture(const std::string& text, const CHyprColor& ink, int pt, bool italic) {
-    const auto key = std::format("{}|{:.2f}|{}|{}", text, ink.r, pt, italic);
+    // The whole ink in the key: the two page words differ by ALPHA alone now
+    // (white / white at 60 %), and a key of the red channel gave them one texture.
+    const auto key = std::format("{}|{:.2f},{:.2f},{:.2f},{:.2f}|{}|{}", text, ink.r, ink.g, ink.b, ink.a, pt, italic);
     if (const auto it = g_wordTex.find(key); it != g_wordTex.end() && it->second)
         return it->second;
-    auto tex = g_pHyprRenderer->renderText(text, ink, pt, italic, "Sans", 0);
+    auto tex = g_pHyprRenderer->renderText(text, ink, pt, italic, DSN_FONT, 0);
     if (tex)
         g_wordTex[key] = tex;
     return tex;
@@ -2842,8 +2946,11 @@ static void drawPageWords(PHLMONITOR m, float p) {
     std::vector<SW> ws;
     double          total = 0.0;
     for (const auto& pg : g_pages) {
-        const bool on  = pg.base == g_base;
-        auto       tex = wordTexture(pg.label, on ? CHyprColor(0.94, 0.93, 0.97, 1.0) : CHyprColor(0.70, 0.69, 0.76, 1.0), pt, pg.gone);
+        const bool on = pg.base == g_base;
+        // The standard's inks on the dark plate (design standard 0.1, D4/D5):
+        // the page shown in `ink` (white), the others in `ink-secondary`
+        // (white at 60 %). They were (.94,.93,.97) and (.70,.69,.76).
+        auto tex = wordTexture(pg.label, on ? CHyprColor(1.0, 1.0, 1.0, 1.0) : CHyprColor(1.0, 1.0, 1.0, 0.6), pt, pg.gone);
         if (!tex || tex->m_size.x < 1)
             continue;
         total += tex->m_size.x + (ws.empty() ? 0.0 : gap);
@@ -2878,7 +2985,7 @@ static void drawPageWords(PHLMONITOR m, float p) {
             const double e = springOpen(g_slideProg);
             u              = CBox{mix(fromBox.x, onBox.x, e), onBox.y, mix(fromBox.w, onBox.w, e), onBox.h};
         }
-        renderRect(CBox{u.x, u.y + u.h + 2.0 * sc, u.w, std::max(1.0, std::round(1.5 * sc))}, CHyprColor(0.94, 0.93, 0.97, 0.9 * a));
+        renderRect(CBox{u.x, u.y + u.h + 2.0 * sc, u.w, std::max(1.0, std::round(1.5 * sc))}, CHyprColor(1.0, 1.0, 1.0, 0.9 * a)); // the word's ink (white)
     }
 }
 
@@ -3053,6 +3160,9 @@ static void drawOverview(PHLMONITOR rm, float p, float pl, int zoomTile) {
     stripClip.x += slideShift.x;
     g_emitShift = slideShift;
     g_emitFit = fit;
+    // The windows' curve (radius AND power), read once a frame: every mini,
+    // ring and the drag ghost wear it (design standard 0.1, D1).
+    const SWindowCurve curve = windowCurve();
     // `uvTL/uvBR`: the content's sub-rect within the texture (a card's, or the
     // whole thing) — see CapWin::uv.
     auto drawTex = [&](SP<Render::ITexture> tex, const CBox& b, int round, float a = 1.0f, Vector2D uvTL = {0.0, 0.0},
@@ -3062,7 +3172,7 @@ static void drawOverview(PHLMONITOR rm, float p, float pl, int zoomTile) {
         td.a             = a;
         td.box           = fitBox(g_emitFit, b);
         td.round         = fitRound(g_emitFit, round);
-        td.roundingPower = 2.0f;
+        td.roundingPower = curve.power;
         td.clipBox       = stripClip;
         // COVER, never stretch: when the box's aspect drifts from the
         // capture's (a sibling gliding to its split half, the ghost morphing
@@ -3110,7 +3220,7 @@ static void drawOverview(PHLMONITOR rm, float p, float pl, int zoomTile) {
     // Without a readable gradient, fall back to that old halo in flat amber:
     // a filled rounded rect *behind* the window, the texture covering its
     // interior and leaving a ring.
-    auto haloBorder = [&](const CBox& box, int round) { haloAround(m, box, round); };
+    auto haloBorder = [&](const CBox& box, int round) { haloAround(m, box, round, true, curve.power); };
 
     const auto hoverW = g_hoverWin.lock();
     // Only treat it as a drag once the cursor has left the click slop — before that
@@ -3408,7 +3518,7 @@ static void drawOverview(PHLMONITOR rm, float p, float pl, int zoomTile) {
         g_pHyprRenderer->damageMonitor(rm);
         g_pCompositor->scheduleFrameForMonitor(rm);
     }
-    const int round = (int)std::lround(DSN_WIN_ROUND * m->m_scale * p); // same corners everywhere, incl. the ghost
+    const int round = (int)std::lround(curve.radius * m->m_scale * p); // same corners everywhere, incl. the ghost
     // The picked window (closing) is drawn LAST — it is already on top of the
     // real desktop it lands on.
     const auto          pickW = g_animTarget < 0.5f ? g_ovPick.lock() : PHLWINDOW{};
@@ -3471,13 +3581,13 @@ static void drawOverview(PHLMONITOR rm, float p, float pl, int zoomTile) {
         }
 
         // Act 1 holds the zoom at the desktop, where the overview's corner
-        // (DSN_WIN_ROUND·p) is ~0 — square windows parting at full size. Wear
-        // the window's own rounding there, handing over to the grid's with p.
+        // (the curve's radius·p) is ~0 — square windows parting at full size.
+        // Wear the window's own rounding there, handing over to the grid's with p.
         int wround = round;
         if (opening && w) {
             const CBox   swb = w->getWindowMainSurfaceBox();
             const double k   = swb.w > 0.0 ? box.w / swb.w : 0.0;
-            wround = (int)std::lround(mix(w->rounding() * k, DSN_WIN_ROUND * m->m_scale, p));
+            wround = (int)std::lround(mix(w->rounding() * k, curve.radius * m->m_scale, p));
         }
         CBox was = cw.blurPrev; // last frame's box, seen from where the sliding page stands now
         if (was.w > 0.0)
@@ -5785,8 +5895,10 @@ static void drawMinFlies(PHLMONITOR m) {
                         std::max(1.0, mix(f.from.h, f.to.h, p))};
         if (const auto tex = f.fb ? f.fb->getTexture() : nullptr) {
             CTexPassElement::SRenderData td;
-            td.tex   = tex;
-            td.round = g_golemSquare ? 0 : (int)std::lround(DSN_WIN_ROUND * m->m_scale * p); // corners grow as it becomes a "tile"
+            const SWindowCurve           curve = windowCurve();
+            td.tex                             = tex;
+            td.round         = g_golemSquare ? 0 : (int)std::lround(curve.radius * m->m_scale * p); // corners grow as it becomes a "tile"
+            td.roundingPower = curve.power;
             drawMotionGhosts(m, f.blurPrev, box, 1.0f, [&](const CBox& b, float a) {
                 CTexPassElement::SRenderData g = td;
                 g.box                          = b;
@@ -6549,6 +6661,8 @@ static void toggle() {
     // windows and spread them a second time (the pop at the second swipe).
     // (The spread and act 1 ride different cuts of the spring: hand over the
     // POSITION, mapped onto act 1's cut.)
+    if (!g_active && !g_spreadActive)
+        syncEasySpring(); // only from rest: never re-cut the curves under a motion in flight
     const float spreadWas = !(g_spreadActive && g_spreadTarget >= 0.5f)
         ? 0.0f
         : invSpringCurve(springCurve(g_spreadAnim, g_springTableSpread), g_springTableOpen);
@@ -8439,6 +8553,8 @@ static void runDispatcher(const std::string& name, const std::string& arg) {
 void golemMinimize(PHLWINDOW w) {
     if (!w || g_active || g_spreadActive)
         return;
+    if (g_minFlies.empty())
+        syncEasySpring(); // the one spring, from rest only (see there)
     const auto m = g_pCompositor->getMonitorFromID(w->monitorID());
     if (!m)
         return;
@@ -8569,6 +8685,8 @@ static int luaRestoreMin(lua_State* L) {
         return 0;
     if (g_active || g_spreadActive) // the dock is concealed under an overlay; a bind's restore would fly under the map
         return 0;
+    if (g_minFlies.empty())
+        syncEasySpring(); // the one spring, from rest only (see there)
     const std::string addr = a;
     int64_t           ws   = -1;
     PHLWINDOW         w;
@@ -9293,7 +9411,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.43"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.44"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

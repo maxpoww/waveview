@@ -86,12 +86,28 @@ static float linearLuma(float r, float g, float b) {
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
 }
 
-/// Ink that reads on whatever the bar turns out to be — the daemon's `ink_on`
-/// rule: linear luminance of the fill against the WCAG flip point, so the
-/// strip and the OPTIONS bar choose their ink the same way.
+/// Whether the bar reads as LIGHT — the daemon's `ink_on` rule: linear
+/// luminance of the fill against the WCAG flip point, so the strip and the
+/// OPTIONS bar choose their ink the same way.
+static bool barIsLight(const CHyprColor& bg) {
+    return linearLuma(srgbToLinear(bg.r), srgbToLinear(bg.g), srgbToLinear(bg.b)) > GOLEM_BRIGHT_LUMA;
+}
+
+/// Ink that reads on whatever the bar turns out to be: the standard's `ink`
+/// (design standard 0.1, D4) — black at 90 % on a light strip, white on a dark
+/// one, the values of Windows 11. It was #14171C / #E8E6E3.
 static CHyprColor inkOn(const CHyprColor& bg) {
-    const float L = linearLuma(srgbToLinear(bg.r), srgbToLinear(bg.g), srgbToLinear(bg.b));
-    return L > GOLEM_BRIGHT_LUMA ? CHyprColor{0xFF14171CULL} : CHyprColor{0xFFE8E6E3ULL};
+    return barIsLight(bg) ? CHyprColor{0.F, 0.F, 0.F, 0.9F} : CHyprColor{1.F, 1.F, 1.F, 1.F};
+}
+
+/// The TITLE's ink: the bar's ink while the window has focus, the standard's
+/// `ink-secondary` — the same black or white at 60 % — while it has none
+/// (design standard 0.1, D10: an unfocused window is told by its 1 px line
+/// and its quieter title, not by darkening its content).
+static CHyprColor titleInkOn(const CHyprColor& bg, bool focused) {
+    if (focused)
+        return inkOn(bg);
+    return barIsLight(bg) ? CHyprColor{0.F, 0.F, 0.F, 0.6F} : CHyprColor{1.F, 1.F, 1.F, 0.6F};
 }
 
 /// The strip's colour from the window's sampled top edge — the daemon's
@@ -333,7 +349,7 @@ void CGolemBar::syncFloatTint() {
         return out;
     };
     auto wantActive   = m_hasSample ? flat(*ACTIVE, 0.F) : tint(*ACTIVE);
-    auto wantInactive = m_hasSample ? flat(*INACTIVE, GOLEM_DIM_INACTIVE) : tint(*INACTIVE);
+    auto wantInactive = m_hasSample ? flat(*INACTIVE, golemDimInactive()) : tint(*INACTIVE);
 
     // Only when they actually changed — see the note on `m_tintActive`.
     if (m_tinted && wantActive == m_tintActive && wantInactive == m_tintInactive)
@@ -1279,11 +1295,11 @@ void CGolemBar::renderBarTitle(const Vector2D& bufferSize, const float scale) {
         return;
     }
 
-    // `m_lastInk` is set by the caller, which is also what decides when this
-    // has to run again.
-    m_pTextTex = g_pHyprRenderer->renderText(m_szLastTitle, m_lastInk, scaledSize, false, GOLEM_BAR_FONT, 0);
+    // `m_lastTitleInk` is set by the caller, which is also what decides when
+    // this has to run again.
+    m_pTextTex = g_pHyprRenderer->renderText(m_szLastTitle, m_lastTitleInk, scaledSize, false, GOLEM_BAR_FONT, 0, GOLEM_TITLE_WEIGHT);
     if (m_pTextTex && m_pTextTex->m_size.x > maxWidth)
-        m_pTextTex = g_pHyprRenderer->renderText(m_szLastTitle, m_lastInk, scaledSize, false, GOLEM_BAR_FONT, maxWidth);
+        m_pTextTex = g_pHyprRenderer->renderText(m_szLastTitle, m_lastTitleInk, scaledSize, false, GOLEM_BAR_FONT, maxWidth, GOLEM_TITLE_WEIGHT);
 }
 
 size_t CGolemBar::getVisibleButtonCount(const Vector2D& bufferSize, const float scale) {
@@ -2121,19 +2137,21 @@ void CGolemBar::renderPass(PHLMONITOR pMonitor, const float& a) {
     } else
         g_pHyprOpenGL->renderRect(titleBarBox, color, {.damage = &barDamage, .round = scaledRounding, .roundingPower = m_pWindow->roundingPower()});
 
-    // ⭐ THE HAIRLINE (see GOLEM_CARD_HAIRLINE_*): Beam's border around the whole
+    const bool FOCUSED = PWINDOW->looksActive(); // per screen, like the border (Golem's unfocused-look-per-screen patch)
+
+    // ⭐ THE HAIRLINE (see GOLEM_CARD_HAIRLINE_*): the border around the whole
     // card. The compositor's border shader draws a ring OUTSIDE the box it is
     // given, so the box is the card itself — strip top to content bottom — and
     // the ring hugs the card's outer edge, corners following the same radius
-    // as the strip's top and the content's bottom. Focus picks the alpha the
-    // way Beam's rule does; the window's own fade (`a`) rides along.
+    // as the strip's top and the content's bottom. The standard's `line`: the
+    // bar's ink at 12 %, focused or not; the window's own fade (`a`) rides along.
     {
         CBox card = {DECOBOX.x - pMonitor->m_position.x, DECOBOX.y - pMonitor->m_position.y, DECOBOX.w, DECOBOX.h + PWINDOW->m_realSize->value().y};
         card.translate(PWINDOW->m_floatingOffset).scale(pMonitor->m_scale).round();
-        const bool                 FOCUSED = PWINDOW->looksActive(); // per screen, like the border (Golem's unfocused-look-per-screen patch)
-        Config::CGradientValueData hair    = PWINDOW->m_realBorderColor; // structure only (angle, the ok cache)
+        const CHyprColor           INK  = inkOn(color);
+        Config::CGradientValueData hair = PWINDOW->m_realBorderColor; // structure only (angle, the ok cache)
         hair.m_colors.clear();
-        hair.m_colors.push_back(CHyprColor{FOCUSED ? GOLEM_CARD_HAIRLINE_FOCUSED : GOLEM_CARD_HAIRLINE_UNFOCUSED});
+        hair.m_colors.push_back(CHyprColor(static_cast<float>(INK.r), static_cast<float>(INK.g), static_cast<float>(INK.b), GOLEM_CARD_HAIRLINE_A));
         hair.updateColorsOk();
         g_pHyprOpenGL->renderBorder(card, hair, {.round = scaledRounding, .roundingPower = m_pWindow->roundingPower(), .borderSize = GOLEM_CARD_HAIRLINE_PX, .a = a});
     }
@@ -2142,11 +2160,13 @@ void CGolemBar::renderPass(PHLMONITOR pMonitor, const float& a) {
     // title bar, on the center"* — it left the bar earlier the same day, and
     // its old seat was the LEFT). Re-rendered only when what it shows or the
     // room it has changes: the name, the ink (the bar colour animates with
-    // focus, and the ink flips at its threshold), or the bar's width.
-    if (m_szLastTitle != PWINDOW->m_title || !m_pTextTex || m_pTextTex->m_texID == 0 || inkOn(color) != m_lastInk || m_lastBarW != static_cast<int>(BARBUF.x) ||
-        m_lastNavCount != golemNavCount(navMask())) {
+    // focus, and the ink flips at its threshold; the title's ink also quiets
+    // with the focus, D10), or the bar's width.
+    if (m_szLastTitle != PWINDOW->m_title || !m_pTextTex || m_pTextTex->m_texID == 0 || inkOn(color) != m_lastInk || titleInkOn(color, FOCUSED) != m_lastTitleInk ||
+        m_lastBarW != static_cast<int>(BARBUF.x) || m_lastNavCount != golemNavCount(navMask())) {
         m_szLastTitle  = PWINDOW->m_title;
         m_lastInk      = inkOn(color);
+        m_lastTitleInk = titleInkOn(color, FOCUSED);
         m_lastBarW     = static_cast<int>(BARBUF.x);
         m_lastNavCount = golemNavCount(navMask());
         renderBarTitle(BARBUF, pMonitor->m_scale);
