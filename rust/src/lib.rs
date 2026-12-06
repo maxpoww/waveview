@@ -463,12 +463,15 @@ mod tests {
     }
 
     #[test]
-    fn tile_index_only_covers_1_through_18() {
+    fn tile_index_covers_every_page_of_the_grid() {
+        // Six pages of nine, one grid for every screen (2026-12-05).
         assert_eq!(waveview_tile_for_workspace(1), 0);
         assert_eq!(waveview_tile_for_workspace(9), 8);
         assert_eq!(waveview_tile_for_workspace(18), 17);
+        assert_eq!(waveview_tile_for_workspace(54), 53);
         assert_eq!(waveview_tile_for_workspace(0), -1);
-        assert_eq!(waveview_tile_for_workspace(19), -1);
+        assert_eq!(waveview_tile_for_workspace(55), -1);
+        assert_eq!(waveview_tile_for_workspace(101), -1); // an old per-screen block's desk
         assert_eq!(waveview_tile_for_workspace(-99), -1); // scratchpad/special
     }
 
