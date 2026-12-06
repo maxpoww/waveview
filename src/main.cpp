@@ -191,6 +191,14 @@ static SWindowCurve windowCurve() {
 // `dim_inactive` is on, else 0 — what Window.cpp itself applies. The title
 // bars' unfocused strip follows it (golemBar.hpp declares it), so the dim has
 // ONE value, the compositor's (design standard 0.1, D10: `dim-unfocused`).
+// THE STANDARD (D13): "Reduce motion" (Controls → Accessibility) turns the
+// compositor's animations off (the dock's settings.lua); the overview's own
+// motions follow it — each one lands in the frame it starts (`motionDt`).
+bool golemMotionOff() {
+    static CConfigValue<Config::INTEGER> s_on("animations:enabled");
+    return !configOr<Config::INTEGER>(s_on, 1);
+}
+
 float golemDimInactive() {
     static CConfigValue<Config::INTEGER> s_on("decoration:dim_inactive");
     static CConfigValue<Config::FLOAT>   s_strength("decoration:dim_strength");
@@ -1091,6 +1099,12 @@ static float pacedDt(float dt, PHLMONITOR m) {
     if (n >= 1.f && std::abs(dt / period - n) < 0.25f)
         return n * period;
     return dt;
+}
+
+// The motions' clock: the wall's, or "all at once" while motion is reduced
+// (every progress below is clamped, so a huge step lands it at once).
+static float motionDt(float dt) {
+    return golemMotionOff() ? 1.0e6f : dt;
 }
 
 // 2. MOTION BLUR, BELOW 100 Hz ONLY. At 60 Hz the tuned motions are 8–15
@@ -5803,7 +5817,7 @@ static void onRenderSpread(PHLMONITOR m) {
     g_spreadLastT  = now;
     dt             = pacedDt(dt, m);
     g_frameDt        = dt;
-    const float step = dt / SPREAD_SECONDS;
+    const float step = motionDt(dt) / SPREAD_SECONDS;
     if (g_spreadAnim < g_spreadTarget) {
         g_spreadAnim = std::min(g_spreadTarget, g_spreadAnim + step);
         if (g_spreadAnim >= g_spreadTarget)
@@ -5889,7 +5903,7 @@ static void drawMinFlies(PHLMONITOR m) {
         // Minimize and restore each ride their own dial (a restore fly carries
         // no land message).
         const bool restoring = f.landMsg.empty();
-        f.t = std::min(1.0f, f.t + dt / (restoring ? RESTORE_SECONDS : MINIMIZE_SECONDS));
+        f.t = std::min(1.0f, f.t + motionDt(dt) / (restoring ? RESTORE_SECONDS : MINIMIZE_SECONDS));
         const float p = springCurve(f.t, restoring ? g_springTableRestore : g_springTableMin);
         const CBox  box{mix(f.from.x, f.to.x, p), mix(f.from.y, f.to.y, p), std::max(1.0, mix(f.from.w, f.to.w, p)),
                         std::max(1.0, mix(f.from.h, f.to.h, p))};
@@ -5987,7 +6001,7 @@ static void onRender(eRenderStage stage) {
     dt             = pacedDt(dt, m);
     g_frameDt        = dt;
     // The open runs on its own clock (`OPEN_SECONDS`), every close on the shared one.
-    const float step = dt / (g_animTarget >= 0.5f ? OPEN_SECONDS : MOTION_SECONDS);
+    const float step = motionDt(dt) / (g_animTarget >= 0.5f ? OPEN_SECONDS : MOTION_SECONDS);
     // The open's acts: hold everything while the stage's real picture is on
     // its way; then act 1 (the spread, full size) leads and the zoom waits for
     // its cue.
@@ -6017,13 +6031,13 @@ static void onRender(eRenderStage stage) {
 
     // The close's layout blend runs WITH the zoom (see `g_landAnim`).
     if (g_animTarget < 0.5f && g_landAnim > 0.f)
-        g_landAnim = std::max(0.0f, g_landAnim - dt / MOTION_SECONDS);
+        g_landAnim = std::max(0.0f, g_landAnim - motionDt(dt) / MOTION_SECONDS);
 
     // Page-flip scroll: the spring's glide (dt-based) — gentle landing, no
     // max-velocity kick on frame one. While it moves, hover retargets under
     // the stationary cursor and frames keep coming.
     if (g_scrollProg < 1.0f) {
-        g_scrollProg = std::min(1.0f, g_scrollProg + dt / OPEN_SECONDS); // the opening's own clock and curve (Max: the slides
+        g_scrollProg = std::min(1.0f, g_scrollProg + motionDt(dt) / OPEN_SECONDS); // the opening's own clock and curve (Max: the slides
         g_scroll     = mix(g_scrollFrom, g_scrollTarget, springOpen(g_scrollProg)); // move as the overview opens; only the direction differs)
         if (m == g_captureMon.lock())
             if (const auto lm = ovLay())
@@ -6036,7 +6050,7 @@ static void onRender(eRenderStage stage) {
     }
     // The slide between screens' pages: the same glide.
     if (g_slideProg < 1.0f) {
-        g_slideProg = std::min(1.0f, g_slideProg + dt / OPEN_SECONDS); // as the vertical flip: the opening's clock
+        g_slideProg = std::min(1.0f, g_slideProg + motionDt(dt) / OPEN_SECONDS); // as the vertical flip: the opening's clock
         g_pHyprRenderer->damageMonitor(m);
         g_pCompositor->scheduleFrameForMonitor(m);
     }
@@ -6126,7 +6140,7 @@ static void onRender(eRenderStage stage) {
         if (g_openedFromStage && !g_openHold)
             g_openBlend = 1.0f;
         else if (!g_openHold)
-            g_openBlend = std::min(1.0f, g_openBlend + dt / OPEN_SECONDS);
+            g_openBlend = std::min(1.0f, g_openBlend + motionDt(dt) / OPEN_SECONDS);
         pl = springOpen(g_openBlend);
     } else {
         pl = springToward0(g_landAnim);
@@ -9411,7 +9425,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.44"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.45"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
