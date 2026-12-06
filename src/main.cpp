@@ -2,6 +2,7 @@
 // private/public hack below, so their include guards are already set and the
 // macro can't rewrite libstdc++ access specifiers.
 #include <algorithm>
+#include <array>
 #include <any>
 #include <charconv>
 #include <chrono>
@@ -88,10 +89,18 @@ int         waveview_spread_layout(const Rect* wins, int n, double ax, double ay
                                    Rect* out);
 }
 
-// 3x6 workspace grid (18 workspaces); rows 4-6 live below the fold and
-// scroll into view. Must match the brain's N_TILES.
-static constexpr int      N_TILES   = 18;
-static constexpr uint32_t ALL_TILES = (1u << N_TILES) - 1;
+// The desk grid: 3 columns, in PAGES of 3 rows stacked downward; the rows
+// below the page shown scroll into view. ONE grid for every screen (Max,
+// 2026-12-05: "todas en la misma pagina y que se vayan apilando en nuevas
+// paginas (hacia abajo) sin importar la pantalla"): desks 1..9 are page 1,
+// 10..18 page 2, and so on; a page appears below when the last one fills
+// (`pageCount`). Must match the brain's N_TILES.
+static constexpr int TILES_PER_PAGE = 9;
+static constexpr int MAX_PAGES      = 6;
+static constexpr int N_TILES        = TILES_PER_PAGE * MAX_PAGES;
+using TileMask                      = uint64_t; // one bit a tile
+static_assert(N_TILES <= 64, "a tile mask is 64 bits");
+static constexpr TileMask ALL_TILES = N_TILES == 64 ? ~TileMask{0} : (TileMask{1} << N_TILES) - 1;
 
 // The mockup-blessed design (Max, ~/overview-mockup settings 2026-08-30),
 // all in LOGICAL px (scaled to draw space at use): bare wallpaper (no tile
@@ -484,7 +493,7 @@ static SP<Render::ITexture> capTex(const CapWin& cw) {
     return cw.fb ? cw.fb->getTexture() : nullptr;
 }
 
-static void computeTileSpreads(PHLMONITOR m, uint32_t mask, uint32_t occupied); // defined with the spread machinery
+static void computeTileSpreads(PHLMONITOR m, TileMask mask, TileMask occupied); // defined with the spread machinery
 static bool openHasAct1(); // defined with the zoom clock
 static bool anyOutOfView(const std::vector<Rect>& boxes, PHLMONITOR m); // defined with the spread rung
 static void captureSolosForTile(PHLMONITOR m, int tile, const CBox& monbox);    // ditto
@@ -600,7 +609,7 @@ static double          g_scroll       = 0.0;
 static double          g_scrollTarget = 0.0;
 static double          g_scrollFrom   = 0.0; // flip start position
 static float           g_scrollProg   = 1.0; // 0..1 through the flip (1 = settled)
-static int             g_page         = 0; // 0 = workspaces 1-9, 1 = 10-18
+static int             g_page         = 0; // the page on show: 0 = desks 1-9, 1 = 10-18, … (`pageCount`)
 static Time::steady_tp g_pageFlipAt{};     // cooldown: one notch = one flip
 // THE TOUR (Max, 2026-11-12: "the scrolling on the overview to happen always
 // with the same gesture that opens the overview"). Pressed again while the map
@@ -611,7 +620,7 @@ static Time::steady_tp g_pageFlipAt{};     // cooldown: one notch = one flip
 // held at an edge), so the tour never shows one twice.
 struct STourStop {
     int64_t base = 0; // the block (the screen's page)
-    int     page = 0; // its half: 0 = workspaces 1-9, 1 = 10-18
+    int     page = 0; // its page down: 0 = desks 1-9, 1 = 10-18, …
 };
 static std::vector<STourStop> g_toured;
 static bool                   toured(int64_t base, int page) {
@@ -620,6 +629,35 @@ static bool                   toured(int64_t base, int page) {
 static void noteToured() {
     if (!toured(g_base, g_page))
         g_toured.push_back({g_base, g_page});
+}
+
+// How many of the grid's pages are in use (Max, 2026-12-05: "que se vayan
+// apilando en nuevas paginas (hacia abajo)"): the first, every page down to
+// the last one with a desk in use (a window on it, or on show on a screen),
+// and one empty page more when that last one is FULL — so a new page appears
+// below as the last fills, ready for what comes next. Never fewer than the
+// page on show (a page emptied while you look at it stays until you leave).
+static int pageCount() {
+    std::array<bool, N_TILES> used{};
+    for (const auto& ws : g_pCompositor->getWorkspaces()) {
+        if (!ws || ws->m_isSpecialWorkspace)
+            continue;
+        const int t = tileFor(ws->m_id);
+        if (t < 0)
+            continue;
+        const auto host = ws->m_monitor.lock();
+        if (ws->getWindows() > 0 || (host && host->m_enabled && host->activeWorkspaceID() == ws->m_id))
+            used[t] = true;
+    }
+    int last = 0;
+    for (int t = 0; t < N_TILES; ++t)
+        if (used[t])
+            last = t / TILES_PER_PAGE;
+    bool full = true;
+    for (int t = last * TILES_PER_PAGE; t < (last + 1) * TILES_PER_PAGE; ++t)
+        full = full && used[t];
+    const int n = std::max(last + 1 + (full ? 1 : 0), g_page + 1);
+    return std::clamp(n, 1, MAX_PAGES);
 }
 
 // The carried window's picture, for a page that does not hold the window: the
@@ -695,7 +733,7 @@ static PHLMONITORREF   g_origMon;       // …that monitor
 // window over the tiles to an edge.
 static std::vector<std::pair<PHLMONITORREF, int64_t>> g_origShown;
 static bool            g_origFloating = false; // float state at gesture start
-static uint32_t        g_dirtyTiles   = 0;     // tiles touched since the last full capture
+static TileMask        g_dirtyTiles   = 0;     // tiles touched since the last full capture
 // The commit machinery warps the cursor (beginRealDrag / endRealDrag seed
 // their drags with warps); each warp fires a SYNTHETIC motion event that
 // re-entered updateHoverAt and overwrote g_dragCursor mid-commit — the
@@ -717,7 +755,7 @@ static Time::steady_tp g_boostUntil{};  // fast recapture while a real re-tile s
 // Mark the workspace's tile for the next partial capture; no-op off-grid.
 static void markDirty(int64_t wsId) {
     if (const int t = tileFor(wsId); t >= 0)
-        g_dirtyTiles |= (1u << t);
+        g_dirtyTiles |= (TileMask{1} << t);
 }
 // Capture at ~20fps for the next BOOST_MS — a real re-tile is springing
 // and the tiles should show the actual animation.
@@ -776,9 +814,9 @@ static void unwatchWindow(PHLWINDOW w) {
 // Compare every window on `m` against its last signature, refreshing the
 // signatures as it goes; returns the tiles that changed (a window that moved
 // tiles dirties both). Windows gone since the last scan dirty their tile.
-static uint32_t scanWindowChanges(PHLMONITOR m) {
-    uint32_t dirty = 0;
-    auto     bit   = [](int t) { return t >= 0 ? (1u << t) : 0u; };
+static TileMask scanWindowChanges(PHLMONITOR m) {
+    TileMask dirty = 0;
+    auto     bit   = [](int t) { return t >= 0 ? (TileMask{1} << t) : TileMask{0}; };
     std::unordered_set<const void*> seen;
     for (auto& w : g_pCompositor->m_windows) {
         if (!w || !w->m_isMapped || w->isHidden() || tileFor(w->workspaceID()) < 0) // (a page's desks can be on any screen)
@@ -1259,6 +1297,17 @@ void golemMinimize(PHLWINDOW w); // defined with the deck-capture plumbing it re
 // refuses to open over it; the full story lives at its old site above
 // toggle(), where waverunner sets it via set_stage.
 static bool g_stageMode = false;
+// THE SCREEN the stage is on (waverunner's `set_stage(true, "<screen>")`): the
+// stage is ONE screen's (Max, 2026-12-05: "si llamo stage en una pantalla las
+// otras tienen que seguir como si nada"). Its gestures, its spread lock and its
+// overview hand-offs are that screen's; every other screen goes on as ever.
+// Empty: every screen, as a waverunner that names none means.
+static std::string g_stageMon;
+static bool        stagedOn(PHLMONITOR m) {
+    return g_stageMode && (g_stageMon.empty() || !m || m->m_name == g_stageMon);
+}
+// The gesture that began on the stage's screen (taken at its begin).
+static bool g_stageGesture = false;
 
 // Defined further down; used by the pointer handlers above their definitions.
 static void jumpTo(int wsId, bool startTheClose = true);
@@ -1463,7 +1512,7 @@ static void captureBackdrop(PHLMONITOR m, const CBox& monbox) {
 // (allowCustomUV) into g_fbs[tile] — the window's normalized rect within the full
 // monitor-resolution snapshot — rather than re-rendering the window, so this
 // reuses the proven workspace capture and needs no standalone-window render.
-static void captureWindows(PHLMONITOR m, uint32_t mask = ALL_TILES) {
+static void captureWindows(PHLMONITOR m, TileMask mask = ALL_TILES) {
     // Remember each window's last-drawn hit-box so pointer hit-testing keeps
     // working across the rebuild — otherwise the fresh entries carry a zeroed
     // box until the next drawOverview, and a pointer move in that gap drops the
@@ -1629,7 +1678,7 @@ static void captureWindows(PHLMONITOR m, uint32_t mask = ALL_TILES) {
         // Off-mask windows keep last cycle's crop untouched (their tile's
         // snapshot wasn't re-rendered either) — unless the FB is missing or
         // wrong-sized, which forces a fresh crop regardless.
-        bool fresh = (mask & (1u << tile)) != 0;
+        bool fresh = (mask & (TileMask{1} << tile)) != 0;
         if (!cw.fb) {
             cw.fb = g_pHyprRenderer->createFB("waveview-win");
             prepCapture(cw.fb, fbw, fbh, m);
@@ -1784,7 +1833,8 @@ static SFit pageFit() {
 // Debug trace for the drag rounds (Max reproduces, we read the log):
 // appended to /tmp/waveview-trace.log, ms since plugin load.
 static void trace(const char* fmt, ...) {
-    static FILE* f = fopen("/tmp/waveview-trace.log", "a");
+    // (A test compositor names its own file, so its lines never mix with the session's.)
+    static FILE* f = fopen(getenv("WAVEVIEW_TRACE") ? getenv("WAVEVIEW_TRACE") : "/tmp/waveview-trace.log", "a");
     if (!f)
         return;
     static const auto t0 = Time::steadyNow();
@@ -1804,14 +1854,14 @@ static void trace(const char* fmt, ...) {
 // page is photographed screen by screen — each desk on the screen it is on,
 // at that screen's size. `g_capMine`: the tiles of the screen being done; the
 // loops that free or re-decide a tile's state keep to those.
-static uint32_t   g_capMine = ALL_TILES;
+static TileMask   g_capMine = ALL_TILES;
 static PHLMONITOR tileMon(int tile) {
     if (const auto ws = g_pCompositor->getWorkspaceByID(wsFor(tile)))
         if (const auto wm = ws->m_monitor.lock(); wm && wm->m_enabled)
             return wm;
     return g_captureMon.lock(); // no such desk yet: nothing to photograph, the map's screen stands in
 }
-static void captureWorkspacesOn(PHLMONITOR m, uint32_t mask);
+static void captureWorkspacesOn(PHLMONITOR m, TileMask mask);
 // The part of tile `t` (laid out for screen `lay`) that a desk living on screen
 // `tm` takes: all of it on the map's own screen, else the largest piece of it
 // in `tm`'s shape, centred — the desk keeps its shape in its tile.
@@ -1822,12 +1872,12 @@ static Rect tileSeat(PHLMONITOR lay, const Rect& t, PHLMONITOR tm) {
     const double  k = std::min(t.w / u.w, t.h / u.h);
     return Rect{t.x + (t.w - u.w * k) / 2.0, t.y + (t.h - u.h * k) / 2.0, u.w * k, u.h * k};
 }
-static void captureWorkspaces(PHLMONITOR d, uint32_t mask = ALL_TILES) {
+static void captureWorkspaces(PHLMONITOR d, TileMask mask = ALL_TILES) {
     if (const auto cm = g_captureMon.lock())
         d = cm;
     if (!d)
         return;
-    std::vector<std::pair<PHLMONITOR, uint32_t>> screens{{d, 0u}}; // the map's own first: it photographs the backdrop
+    std::vector<std::pair<PHLMONITOR, TileMask>> screens{{d, TileMask{0}}}; // the map's own first: it photographs the backdrop
     for (int i = 0; i < N_TILES; ++i) {
         const auto tm = tileMon(i);
         auto       it = std::ranges::find_if(screens, [&](const auto& e) { return e.first == tm; });
@@ -1835,7 +1885,7 @@ static void captureWorkspaces(PHLMONITOR d, uint32_t mask = ALL_TILES) {
             screens.emplace_back(tm, 0u);
             it = screens.end() - 1;
         }
-        it->second |= 1u << i;
+        it->second |= TileMask{1} << i;
     }
     for (const auto& [mon, mine] : screens) {
         g_capMine = mine;
@@ -1853,7 +1903,7 @@ static void captureWorkspaces(PHLMONITOR d, uint32_t mask = ALL_TILES) {
         return tileFor(w->workspaceID()) < 0 || w->m_monitor.lock() != cw.mon.lock();
     });
 }
-static void captureWorkspacesOn(PHLMONITOR m, uint32_t mask) {
+static void captureWorkspacesOn(PHLMONITOR m, TileMask mask) {
     if (!m)
         return;
 
@@ -1883,12 +1933,12 @@ static void captureWorkspacesOn(PHLMONITOR m, uint32_t mask) {
     // an occupied tile with no valid FB is captured even off-mask (a
     // window can land on a previously-empty view mid-boost — without the
     // force it would vanish from the grid until the next full pass).
-    uint32_t occupied = 0;
+    TileMask occupied = 0;
     for (auto& w : g_pCompositor->m_windows) {
         if (!w || !w->m_isMapped || w->isHidden() || w->monitorID() != m->m_id)
             continue;
         if (const int t = tileFor(w->workspaceID()); t >= 0)
-            occupied |= (1u << t);
+            occupied |= (TileMask{1} << t);
     }
 
     // STAGE 2: decide which tiles show their collage, and where every window
@@ -1898,10 +1948,10 @@ static void captureWorkspacesOn(PHLMONITOR m, uint32_t mask) {
     sweepSolos();
 
     for (int i = 0; i < N_TILES; ++i) {
-        if (!(g_capMine & (1u << i)))
+        if (!(g_capMine & (TileMask{1} << i)))
             continue; // another screen's desk
         auto& fb = g_fbs[i];
-        if (!(occupied & (1u << i))) {
+        if (!(occupied & (TileMask{1} << i))) {
             if (fb) {
                 fb->release();
                 fb.reset();
@@ -1910,7 +1960,7 @@ static void captureWorkspacesOn(PHLMONITOR m, uint32_t mask) {
             continue;
         }
         const bool collage = g_tileSpread[i].on;
-        if (!(mask & (1u << i)) && g_tileCaptured[i] &&
+        if (!(mask & (TileMask{1} << i)) && g_tileCaptured[i] &&
             (collage || (fb && fb->m_size == monbox.size() && fb->m_drmFormat == (m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888))))
             continue; // not dirty: last photograph stands
         if (collage) {
@@ -2129,16 +2179,16 @@ static Rect spreadCard(PHLWINDOW w) {
 // scale. Off-mask tiles keep their collage exactly like they keep their
 // snapshot; a mid-drag window is out of its collage like it is out of its
 // tile (its parked-offscreen box would poison the layout).
-static void computeTileSpreads(PHLMONITOR m, uint32_t mask, uint32_t occupied) {
+static void computeTileSpreads(PHLMONITOR m, TileMask mask, TileMask occupied) {
     for (int i = 0; i < N_TILES; ++i) {
-        if (!(g_capMine & (1u << i)))
+        if (!(g_capMine & (TileMask{1} << i)))
             continue; // another screen's desk
-        if (!(mask & (1u << i)) && g_tileCaptured[i])
+        if (!(mask & (TileMask{1} << i)) && g_tileCaptured[i])
             continue; // not dirty: last collage stands with the last photograph
         auto& ts = g_tileSpread[i];
         ts.on    = false;
         ts.slots.clear();
-        if (!(occupied & (1u << i)))
+        if (!(occupied & (TileMask{1} << i)))
             continue;
         // THE SAME LAYOUT AS THE LEVEL-1 SPREAD, input for input (Max,
         // 2026-09-25: *"the spread order should remain to the overview"*).
@@ -2570,7 +2620,7 @@ static void syncEasySpring() {
 }
 
 static void openSpread(PHLMONITOR m) {
-    if (g_spreadActive || g_active || g_stageMode || !m)
+    if (g_spreadActive || g_active || stagedOn(m) || !m)
         return;
     syncEasySpring();
     const auto pop = spreadPopulation(m);
@@ -3845,7 +3895,7 @@ static void onLiveTimer(SP<CEventLoopTimer> self, void*) {
         const bool full = !boosting && ++g_ticksSinceFullPass >= FULL_PASS_EVERY;
         if (full)
             g_ticksSinceFullPass = 0;
-        const uint32_t mask = full ? ALL_TILES : g_dirtyTiles;
+        const TileMask mask = full ? ALL_TILES : g_dirtyTiles;
         if (mask)
             captureWorkspaces(m, mask);
         else
@@ -4213,7 +4263,7 @@ static void unpinForMap() {
 static void repinAfterMap(bool photograph) {
     if (g_mapUnpinned.empty())
         return;
-    uint32_t changed = 0;
+    TileMask changed = 0;
     for (auto& ref : g_mapUnpinned) {
         const auto w = ref.lock();
         if (!w || !w->m_isMapped || w->m_pinned || !w->m_isFloating || w->isFullscreen())
@@ -4224,8 +4274,8 @@ static void repinAfterMap(bool photograph) {
         trace("map repin ws=%d pinned=%d", (int)w->workspaceID(), (int)w->m_pinned);
         for (const int t : {was, now})
             if (t >= 0) {
-                changed |= 1u << t;
-                g_dirtyTiles |= 1u << t;
+                changed |= TileMask{1} << t;
+                g_dirtyTiles |= TileMask{1} << t;
             }
     }
     g_mapUnpinned.clear();
@@ -4331,7 +4381,7 @@ static CBox floatShare(const PHLWINDOW& w, const Vector2D& centre, const Vector2
 static void seatOwed() {
     if (g_seatLater.empty())
         return;
-    uint32_t moved = 0;
+    TileMask moved = 0;
     for (auto& e : g_seatLater) {
         const auto w = e.win.lock();
         if (!w || !w->m_isMapped || w->workspaceID() == e.ws)
@@ -4352,7 +4402,7 @@ static void seatOwed() {
         markDirty(w->workspaceID());
         const int t = tileFor((int)w->workspaceID());
         if (t >= 0)
-            moved |= 1u << t;
+            moved |= TileMask{1} << t;
     }
     g_seatLater.clear();
     if (moved)
@@ -4593,7 +4643,7 @@ static bool landAt(PHLMONITOR m, const Vector2D& c, PHLWINDOW dw, const LiveComm
     trace("land tile=%d side=%d under=%p ws=%d desk=(%.0f,%.0f)", sig.tile, sig.side, (void*)under.get(),
           (int)dw->workspaceID(), desk.x, desk.y);
     markDirty(dw->workspaceID());
-    g_dirtyTiles |= (1u << sig.tile);
+    g_dirtyTiles |= (TileMask{1} << sig.tile);
     // A FLOAT lies where it is dropped while the map is up, and owes its own
     // place on any workspace but the one it was first picked up on — see
     // `g_seatLater`. (Every landing on a tile comes through here: the live
@@ -5108,8 +5158,8 @@ static int edgeLeadsTo(eEdgeHold e) {
     switch (e) {
         case EDGE_LEFT: return at > 0 ? at - 1 : -1;
         case EDGE_RIGHT: return at >= 0 && at + 1 < (int)g_pages.size() ? at + 1 : -1;
-        case EDGE_UP: return g_page == 1 ? 0 : -1;
-        case EDGE_DOWN: return g_page == 0 ? 1 : -1;
+        case EDGE_UP: return g_page > 0 ? g_page - 1 : -1;
+        case EDGE_DOWN: return g_page + 1 < pageCount() ? g_page + 1 : -1;
         default: return -1;
     }
 }
@@ -5336,7 +5386,7 @@ static void onMouseAxis(IPointer::SAxisEvent e, Event::SCallbackInfo& info) {
     } else {
         dir = e.delta > 0.0 ? 1 : e.delta < 0.0 ? -1 : 0;
     }
-    const int next = std::clamp(g_page + dir, 0, 1);
+    const int next = std::clamp(g_page + dir, 0, pageCount() - 1);
     if (next == g_page || !m)
         return;
     turnPage(g_base, next); // retarget-safe: a mid-flight flip re-eases
@@ -6252,7 +6302,7 @@ static void notifyWaverunner(bool on) {
 // nothing new. Call it once the pick's focus is applied — waverunner stages
 // whatever the map left focused.
 static void tellStageResume() {
-    if (g_stageMode)
+    if (stagedOn(g_captureMon.lock()))
         sendWaverunner("stage-resume\n");
 }
 
@@ -6504,7 +6554,7 @@ static bool tourNext() {
     const int at = std::max(0, pageIndex(g_base));
     for (int k = 0; k < std::max(n, 1); ++k) {
         const int64_t base = n ? g_pages[(at + k) % n].base : g_base;
-        for (int half = 0; half < 2; ++half)
+        for (int half = 0; half < pageCount(); ++half)
             if (!toured(base, half) && blockHalfHasWindows(base, half)) {
                 trace("tour -> page %lld half %d", (long long)base, half);
                 turnPage(base, half);
@@ -6600,7 +6650,7 @@ static void startClose() {
     }
     seatOwed(); // floats carried to another workspace take their own place now, under the map
     repinAfterMap(true); // …and what the map unpinned is pinned again
-    if (g_stageMode) {
+    if (stagedOn(g_captureMon.lock())) {
         g_stageClosePending = true;
         g_stageCloseAt      = Time::steadyNow();
         tellStageResume();
@@ -6710,14 +6760,16 @@ static void toggle() {
         openBlendFrom = invSpringCurve(springToward0(g_landAnim), g_springTableOpen);
     }
     g_landAnim        = 0.0f; // an open never lands; a stale glide must not hold the close condition
-    g_openedFromStage = g_stageMode; // held until the next open
+    // (Over the stage only when the map opens on its screen: under the pointer.)
+    const bool overStage = stagedOn(g_pCompositor->getMonitorFromCursor());
+    g_openedFromStage    = overStage; // held until the next open
     g_openBlend       = std::max(spreadWas, openBlendFrom); // the reveal starts from bunched — or from the spread / the blend on screen
     g_openFromSpread = spreadWas > 0.0f;
     g_ovPick.reset();
     g_ovWasSettled = g_ovChasing = false;
     for (auto& cw : g_wins)
         cw.blurPrev = CBox{}; // no smear from a previous visit's last frame
-    g_openHold       = g_stageMode;        // the stage's real picture is still to come (`luaRecapture`)
+    g_openHold       = overStage;          // the stage's real picture is still to come (`luaRecapture`)
     g_openHoldAt     = Time::steadyNow();
     g_stageDimPaint = false;
     g_stageDimAsk   = false;
@@ -6828,10 +6880,12 @@ static void onSwipeBegin(IPointer::SSwipeBeginEvent e, Event::SCallbackInfo& inf
     // The stage's own gesture: 3 or 4 fingers, the same counts the config gives
     // the workspace swipe, so the hand does what it already knew — it just
     // travels the deck instead of the workspaces while the stage is up.
-    g_stageSwipe     = g_stageMode && (e.fingers == 3 || e.fingers == 4);
+    // (The stage's own screen only: a swipe on another screen is that screen's.)
+    g_stageGesture   = stagedOn(g_pCompositor->getMonitorFromCursor());
+    g_stageSwipe     = g_stageGesture && (e.fingers == 3 || e.fingers == 4);
     g_stageSwipeDx   = 0.0;
     g_stageSwipeSent = 0.0;
-    if (g_active || g_stageMode || g_spreadActive || ownsSwipe(e.fingers))
+    if (g_active || g_stageGesture || g_spreadActive || ownsSwipe(e.fingers))
         info.cancelled = true; // (ours: Hyprland's own workspace swipe never starts)
     g_deskSwiping = false;
     g_deskTravel  = 0.0;
@@ -6840,7 +6894,7 @@ static void onSwipeBegin(IPointer::SSwipeBeginEvent e, Event::SCallbackInfo& inf
     // stay put over the sliding windows, goes away at once (Max, 2026-10-08:
     // *"i want the card to hide instantly when i swipe through workspaces"*)
     // and comes back when the fingers have left and the slide has settled.
-    g_cardAway = !g_active && !g_stageMode && !g_spreadActive && (e.fingers == 3 || e.fingers == 4);
+    g_cardAway = !g_active && !g_stageGesture && !g_spreadActive && (e.fingers == 3 || e.fingers == 4);
     if (g_cardAway)
         sendWaverunner("card away\n");
     trace("SWIPE begin f=%d active=%d spread=%d stage=%d consumed=%d", (int)e.fingers, (int)g_active, (int)g_spreadActive,
@@ -6900,7 +6954,7 @@ static void onSwipeUpdate(IPointer::SSwipeUpdateEvent e, Event::SCallbackInfo& i
     // The stage owns the trackpad — but only while it is the thing on screen.
     // With the overview open OVER it, the map owns the gestures and they run the
     // ordinary path below (which is where its own ladder and Escape live).
-    if (g_stageMode && !g_active) {
+    if (g_stageGesture && !g_active) {
         info.cancelled = true; // no workspace swipe underneath the stage
         g_swipeAcc += e.delta;
         // A gesture is one axis or the other, and the first one to be decisive
@@ -7036,7 +7090,7 @@ static void onSwipeUpdate(IPointer::SSwipeUpdateEvent e, Event::SCallbackInfo& i
 }
 
 static void onSwipeEnd(IPointer::SSwipeEndEvent, Event::SCallbackInfo& info) {
-    if (g_active || g_stageMode || g_spreadActive || ownsSwipe(g_swipeFingers))
+    if (g_active || g_stageGesture || g_spreadActive || ownsSwipe(g_swipeFingers))
         info.cancelled = true;
     if (g_deskSwiping) {
         g_deskSwiping = false;
@@ -7080,8 +7134,12 @@ static std::unordered_map<int64_t, std::string> g_deskPut; // desk -> the screen
 static void noteDeskPut(int64_t id, PHLMONITOR on) {
     if (!on)
         return;
-    const auto key = screenRuleKey(on);
-    if (Config::workspaceRuleMgr()->getBoundMonitorStringForWS(std::to_string(id)) == key)
+    const auto key   = screenRuleKey(on);
+    const auto bound = Config::workspaceRuleMgr()->getBoundMonitorStringForWS(std::to_string(id));
+    // A desk no rule binds to a screen (one grid for every screen, 2026-12-05)
+    // has no home to be sent back to, so there is nothing to give back: a
+    // record would only move it, on a connect, off a screen showing it now.
+    if (bound.empty() || bound == key)
         g_deskPut.erase(id);
     else
         g_deskPut[id] = key;
@@ -7786,8 +7844,10 @@ static void jumpToWindow(PHLWINDOW w) {
     // on top, i want the animation of clicking on a window on spread"*): the
     // desktop is made right UNDER the map at click time — a fullscreen sibling
     // dropped, the pick raised — so the landing glides home over an
-    // already-correct desktop. Not over the stage: it owns its own shape.
-    if (!g_stageMode) {
+    // already-correct desktop. Not over the stage: it owns its own shape (a
+    // window of another screen than the stage's is ordinary).
+    const bool staged = stagedOn(w->m_monitor.lock());
+    if (!staged) {
         for (auto& o : g_pCompositor->m_windows)
             if (o && o != w && o->m_isMapped && o->workspaceID() == w->workspaceID() && o->isFullscreen())
                 g_pCompositor->setWindowFullscreenInternal(o, FSMODE_NONE);
@@ -7803,12 +7863,12 @@ static void jumpToWindow(PHLWINDOW w) {
     // skip the focus change's fades to their end on that workspace — the pick
     // lit, the one it replaced dimmed — and re-photograph that one tile (~1ms),
     // so the landing already shows the focused desktop. Not over the stage.
-    if (!g_stageMode) {
+    if (!staged) {
         settleFocusLook(w->workspaceID());
         if (const auto m = ovLay(); m && g_active) {
             const int t = tileFor(w->workspaceID());
             if (t >= 0)
-                captureWorkspaces(m, 1u << t);
+                captureWorkspaces(m, TileMask{1} << t);
         }
     }
     // Only NOW: the stage rebuilds itself on whatever the map left focused, and
@@ -9009,7 +9069,7 @@ static int luaStageReady(lua_State*) {
     // PAINTED over the map instead (`g_stageDimPaint`, same frame, one step),
     // so only the zoom tile needs its new picture: a single-tile pass, ~1 ms.
     if (const auto m = ovLay(); m && g_zoomTile >= 0 && g_zoomTile < N_TILES)
-        captureWorkspaces(m, 1u << g_zoomTile);
+        captureWorkspaces(m, TileMask{1} << g_zoomTile);
     g_stageDimPaint = true; // same frame as the morph: one step, not a growth
     g_stageDimAsk   = true;
     damageAll();
@@ -9055,7 +9115,7 @@ static int luaCycle(lua_State*) {
 // spread gives way to it; over the overview or the stage it does nothing.
 static int luaSpreadApp(lua_State* L) {
     const char* cls = lua_tostring(L, 1);
-    if (!cls || !*cls || g_active || g_stageMode)
+    if (!cls || !*cls || g_active || stagedOn(g_pCompositor->getMonitorFromCursor()))
         return 0;
     if (g_spreadActive)
         snapCloseSpread(false);
@@ -9219,6 +9279,7 @@ static int luaResizeSnapped(lua_State* L) {
 static int luaDebugState(lua_State*) {
     const auto& dc  = g_layoutManager->dragController();
     const auto  foc = Desktop::focusState()->window();
+    trace("STATE grid: pages=%d screenPages=%zu page=%d", pageCount(), g_pages.size(), g_page);
     trace("STATE ov: active=%d anim=%.2f>%.2f land=%.2f blend=%.2f hold=%d fromStage=%d fromSpread=%d linger=%d base=%lld page=%d toured=%zu edge=%d scroll=%.2f "
           "| spread=%d %.2f>%.2f | stage=%d closePending=%d stageSwipe=%d | busy=%d resizing=%d resizeWin=%d dragWin=%d dragReal=%d "
           "dragMoved=%d pressTile=%d hover=%d pick=%d warpPending=%d warpHid=%d watch=%d | swipeLive=%d fired=%d fingers=%d "
@@ -9238,7 +9299,7 @@ static int luaDebugState(lua_State*) {
         Rect        tiles[N_TILES];
         const int   n = computeTiles(m, tiles);
         std::string out;
-        for (int i = 0; i < n && i < N_TILES; ++i) {
+        for (int i = 0; i < n && i < pageCount() * TILES_PER_PAGE; ++i) {
             const Vector2D tl = drawSpaceToGlobal(m, Vector2D{tiles[i].x, tiles[i].y});
             const Vector2D br = drawSpaceToGlobal(m, Vector2D{tiles[i].x + tiles[i].w, tiles[i].y + tiles[i].h});
             out += std::format("{}:{:.0f},{:.0f},{:.0f},{:.0f} ", i + 1, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
@@ -9255,11 +9316,69 @@ static int luaDebugState(lua_State*) {
 // STAGE mode owns the screen. Entering also shuts the overview if it happens to
 // be open, so the stage never comes up underneath it.
 static int luaSetStage(lua_State* L) {
-    g_stageMode = lua_toboolean(L, 1) != 0;
-    if (g_stageMode && g_active)
+    g_stageMode           = lua_toboolean(L, 1) != 0;
+    const char* const mon = lua_gettop(L) >= 2 ? lua_tostring(L, 2) : nullptr;
+    g_stageMon            = g_stageMode && mon ? mon : "";
+    trace("stage %s on '%s'", g_stageMode ? "on" : "off", g_stageMon.c_str());
+    if (g_stageMode && g_active && stagedOn(g_captureMon.lock()))
         closeOverview();
-    if (g_stageMode)
+    if (g_stageMode && stagedOn(g_pCompositor->getMonitorFromCursor()))
         snapCloseSpread(); // the stage takes the whole screen; nothing to glide over
+    return 0;
+}
+
+// `hl.plugin.waveview.staged_here()` — whether the stage is on the screen with
+// the keyboard (Golem's Super+[1-9]: the deck's N-th there, a desk elsewhere).
+static int luaStagedHere(lua_State* L) {
+    lua_pushboolean(L, stagedOn(Desktop::focusState()->monitor()));
+    return 1;
+}
+
+// THE STAGE'S INSET ON ONE SCREEN. `hl.plugin.waveview.stage_gaps("<screen>",
+// top, side, bottom, desk)` adds the stage's workspace rules for that screen
+// alone — the smart-gaps selectors (one tiled window, one fullscreen one) for a
+// task, and every workspace of the screen for a desk — and `stage_gaps("")`
+// takes them away. A rule declared through the config can be overridden but
+// never removed, so from waverunner the inset could only ever be every
+// screen's; here it is added to the list and taken out of it again.
+static std::vector<std::string> g_stageRuleKeys;
+static void                     dropStageRules() {
+    if (g_stageRuleKeys.empty())
+        return;
+    auto& rules = Config::workspaceRuleMgr()->m_rules;
+    std::erase_if(rules, [](const Config::CWorkspaceRule& r) { return std::ranges::find(g_stageRuleKeys, r.m_workspaceString) != g_stageRuleKeys.end(); });
+    g_stageRuleKeys.clear();
+}
+static void relayoutAll() {
+    for (const auto& m : g_pCompositor->m_monitors)
+        if (m && m->m_enabled)
+            g_layoutManager->recalculateMonitor(m);
+}
+static int luaStageGaps(lua_State* L) {
+    const char* const mon = lua_tostring(L, 1);
+    dropStageRules();
+    if (mon && *mon) {
+        const int64_t top = lua_tointeger(L, 2), side = lua_tointeger(L, 3), bottom = lua_tointeger(L, 4);
+        const bool    desk = lua_toboolean(L, 5) != 0;
+        auto          add  = [&](const std::string& sel) {
+            Config::CWorkspaceRule r;
+            r.m_workspaceString = sel;
+            r.m_workspaceId     = WORKSPACE_INVALID;
+            r.m_enabled         = true;
+            r.m_gapsOut         = Config::CCssGapData(top, side, bottom, side);
+            r.m_gapsIn          = Config::CCssGapData(5);
+            Config::workspaceRuleMgr()->m_rules.push_back(r);
+            g_stageRuleKeys.push_back(sel);
+        };
+        const std::string m = mon;
+        // Last in the list, so they win the merge over the config's own.
+        if (desk)
+            add("m[" + m + "]");
+        add("m[" + m + "]w[tv1]");
+        add("m[" + m + "]f[1]");
+    }
+    trace("stage gaps on '%s': %zu rules", mon ? mon : "", g_stageRuleKeys.size());
+    relayoutAll();
     return 0;
 }
 
@@ -9336,6 +9455,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addLuaFunction(handle, "waveview", "minimize", luaMinimize);
     HyprlandAPI::addLuaFunction(handle, "waveview", "restore_min", luaRestoreMin);
     HyprlandAPI::addLuaFunction(handle, "waveview", "set_stage", luaSetStage);
+    HyprlandAPI::addLuaFunction(handle, "waveview", "staged_here", luaStagedHere);
+    HyprlandAPI::addLuaFunction(handle, "waveview", "stage_gaps", luaStageGaps);
     HyprlandAPI::addLuaFunction(handle, "waveview", "card", luaCard);
     HyprlandAPI::addLuaFunction(handle, "waveview", "bars", luaBars);
     HyprlandAPI::addLuaFunction(handle, "waveview", "corners", luaCorners);
@@ -9425,10 +9546,16 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.45"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.46"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
+    // The stage's rules for one screen are ours to take away: left behind, that
+    // screen would keep the stage's inset with nothing to end it.
+    if (!g_stageRuleKeys.empty()) {
+        dropStageRules();
+        relayoutAll();
+    }
     // Unloading while the overview draws is how the 2026-08-30 crash happened:
     // our CUVTexElement/CUVResetElement vtables live in this .so, and Hyprland
     // clears the PREVIOUS frame's pass at the START of the next one

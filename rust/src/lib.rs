@@ -26,14 +26,16 @@ pub extern "C" fn waveview_hello() -> *const c_char {
 /// with the usable area starting at `top` (below the OPTIONS bar plus its
 /// breathing gap — the shim passes reserved strip + 3 logical px).
 ///
-/// Number of overview workspaces: a 3x6 grid, the lower rows revealed by
-/// scrolling (the shim owns the scroll offset; tiles here are unscrolled).
-pub const N_TILES: usize = 18;
+/// Number of overview workspaces: 3 columns in pages of 3 rows, six pages
+/// stacked downward (54 desks), the lower rows revealed by scrolling (the
+/// shim owns the scroll offset and how many pages are in use; tiles here are
+/// unscrolled). One grid for every screen (2026-12-05).
+pub const N_TILES: usize = 54;
 
 /// Mockup-blessed layout (Max's design, ~/overview-mockup settings
-/// 2026-08-30): 3 columns x 6 rows, the visible 3 rows filling the usable
+/// 2026-08-30): 3 columns, the visible 3 rows filling the usable
 /// area with `outer` side/bottom margins and `gap` between tiles; the top
-/// margin is `top` itself (bar + top-gap). Rows 4-6 continue below the
+/// margin is `top` itself (bar + top-gap). The rows below continue the
 /// fold at the same rhythm; the shim scrolls them in page flips.
 ///
 /// All distances arrive in draw-space px (the shim scales the logical
@@ -63,7 +65,7 @@ pub unsafe extern "C" fn waveview_workspace_tiles(
     let cell_h = ((avail_h - outer - 2.0 * gap) / 3.0).max(1.0);
 
     let tiles = std::slice::from_raw_parts_mut(out, N_TILES);
-    for row in 0..6 {
+    for row in 0..N_TILES / 3 {
         for col in 0..3 {
             tiles[row * 3 + col] = Rect {
                 x: outer + col as f64 * (cell_w + gap),
@@ -77,7 +79,7 @@ pub unsafe extern "C" fn waveview_workspace_tiles(
 }
 
 /// Which of the [`N_TILES`] tiles a workspace maps to, or -1 if it's outside
-/// the grid. Workspaces 1..=18 map row-major to tiles 0..=17; specials /
+/// the grid. Workspaces 1..=N_TILES map row-major to tiles 0..N_TILES; specials /
 /// scratchpads (<= 0) and anything beyond are not shown. This is the one
 /// place that owns the workspace→tile policy, so the mapping can grow
 /// (paged grids, per-monitor sets) without touching the shim.
@@ -785,9 +787,9 @@ mod tests {
         let inner_x = tiles[1].x - (tiles[0].x + tiles[0].w);
         let inner_y = tiles[3].y - (tiles[0].y + tiles[0].h);
         assert!((inner_x - gap).abs() < 1e-6 && (inner_y - gap).abs() < 1e-6);
-        // Rows 4-6 continue the exact rhythm below the fold.
+        // Every row below continues the exact rhythm below the fold.
         let row_step = tiles[3].y - tiles[0].y;
-        for r in 1..6 {
+        for r in 1..N_TILES / 3 {
             assert!((tiles[r * 3].y - tiles[0].y - r as f64 * row_step).abs() < 1e-6);
         }
         assert!(tiles[17].y + tiles[17].h > mh); // below the fold, page 2 reveals
