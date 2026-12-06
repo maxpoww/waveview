@@ -1308,6 +1308,19 @@ static bool        stagedOn(PHLMONITOR m) {
 }
 // The gesture that began on the stage's screen (taken at its begin).
 static bool g_stageGesture = false;
+// The desk the stage's screen shows. No other screen takes it — not a swipe,
+// not Super+N, not a pick in the map (Max, 2026-12-06: "stage por pantalla
+// falla cuando tengo stage en una pantalla y en la otra cambio de espacio de
+// trabajo. se rompe" — the other screen's swipe PUSHED the staged desk over to
+// itself and left the stage on an empty desk).
+static bool stageDesk(int64_t id) {
+    if (!g_stageMode || g_stageMon.empty())
+        return false;
+    for (const auto& mon : g_pCompositor->m_monitors)
+        if (mon && mon->m_enabled && mon->m_name == g_stageMon)
+            return mon->activeWorkspaceID() == id;
+    return false;
+}
 
 // Defined further down; used by the pointer handlers above their definitions.
 static void jumpTo(int wsId, bool startTheClose = true);
@@ -1395,6 +1408,207 @@ static void mipmapFB(const SP<Render::IFramebuffer>& fb) {
     t->minFilter  = ok ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR; // an incomplete chain would sample black
     t->setTexParameter(GL_TEXTURE_MIN_FILTER, t->minFilter);
     glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+// ---- A TURNED SCREEN (Max, 2026-12-06: his TCL stands vertical) ----------
+// Hyprland renders a turned screen (transform 90/180/270, flipped) in the
+// screen's own pixels — turned — and so every capture of it came out turned:
+// its windows lay on their side in the tiles, and a window's crop, cut by a
+// render pass at the top left of the work buffer, came from the wrong corner of
+// a turned picture (the "broken" windows). So a capture of a turned screen is
+// TURNED BACK the moment it is taken (`turnUpright`): copied by a tiny shader
+// of our own into a framebuffer of the screen's upright size; and a crop of it
+// is cut by the same shader (`copyTurned` with no turn), never by a render pass
+// on the turned screen. Everything downstream (tiles, minis, the landing, the
+// spread) then sees an upright picture, as on any other screen.
+static void   trace(const char* fmt, ...);
+static GLuint g_turnProg = 0, g_turnVao = 0, g_turnVbo = 0;
+static GLint  g_turnPosLoc = -1, g_turnTcLoc = -1, g_turnTexLoc = -1;
+static int    g_turnMap = -1; // (debug: `turn_debug(k)` tries the k-th of the square's 8 symmetries for transform 90)
+static bool   turnProgram() {
+    if (g_turnProg)
+        return true;
+    static const char* VS = "#version 300 es\nprecision highp float;\nin vec2 pos;\nin vec2 tc;\nout vec2 v_tc;\n"
+                            "void main() { gl_Position = vec4(pos, 0.0, 1.0); v_tc = tc; }\n";
+    static const char* FS = "#version 300 es\nprecision highp float;\nuniform sampler2D tex;\nin vec2 v_tc;\nout vec4 frag;\n"
+                            "void main() { frag = texture(tex, v_tc); }\n";
+    auto compile = [](GLenum type, const char* src) -> GLuint {
+        const GLuint sh = glCreateShader(type);
+        glShaderSource(sh, 1, &src, nullptr);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[512] = {};
+            glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+            trace("turn: shader failed: %s", log);
+            glDeleteShader(sh);
+            return 0;
+        }
+        return sh;
+    };
+    const GLuint vs = compile(GL_VERTEX_SHADER, VS), fs = compile(GL_FRAGMENT_SHADER, FS);
+    if (!vs || !fs)
+        return false;
+    const GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        trace("turn: program failed to link");
+        glDeleteProgram(prog);
+        return false;
+    }
+    g_turnProg   = prog;
+    g_turnPosLoc = glGetAttribLocation(prog, "pos");
+    g_turnTcLoc  = glGetAttribLocation(prog, "tc");
+    g_turnTexLoc = glGetUniformLocation(prog, "tex");
+    glGenVertexArrays(1, &g_turnVao);
+    glGenBuffers(1, &g_turnVbo);
+    return true;
+}
+// The square's eight symmetries on a normalized point: 0 = as it is, 1..3 =
+// turned a quarter more each time, 4..7 = the same, mirrored.
+static Vector2D squareSym(int k, Vector2D p) {
+    const double x = p.x, y = p.y;
+    Vector2D     q;
+    switch (k & 3) {
+        case 0: q = {x, y}; break;
+        case 1: q = {y, 1.0 - x}; break;
+        case 2: q = {1.0 - x, 1.0 - y}; break;
+        default: q = {1.0 - y, x}; break;
+    }
+    if (k & 4)
+        q.x = 1.0 - q.x;
+    return q;
+}
+// Where an upright point of screen `m`'s picture lies in its turned capture.
+static Vector2D turnedOf(wl_output_transform t, Vector2D p) {
+    // Calibrated on the rig (transform 1, a foot window's text): see `turn_debug`.
+    const int k90 = g_turnMap >= 0 ? g_turnMap : 1;
+    switch (t) {
+        case WL_OUTPUT_TRANSFORM_NORMAL: return p;
+        case WL_OUTPUT_TRANSFORM_90: return squareSym(k90, p);
+        case WL_OUTPUT_TRANSFORM_180: return squareSym(k90, squareSym(k90, p));
+        case WL_OUTPUT_TRANSFORM_270: return squareSym(k90, squareSym(k90, squareSym(k90, p)));
+        case WL_OUTPUT_TRANSFORM_FLIPPED: return {1.0 - p.x, p.y};
+        case WL_OUTPUT_TRANSFORM_FLIPPED_90: return turnedOf(WL_OUTPUT_TRANSFORM_90, {1.0 - p.x, p.y});
+        case WL_OUTPUT_TRANSFORM_FLIPPED_180: return turnedOf(WL_OUTPUT_TRANSFORM_180, {1.0 - p.x, p.y});
+        case WL_OUTPUT_TRANSFORM_FLIPPED_270: return turnedOf(WL_OUTPUT_TRANSFORM_270, {1.0 - p.x, p.y});
+    }
+    return p;
+}
+static bool screenTurned(PHLMONITOR m) {
+    return m && m->m_transform != WL_OUTPUT_TRANSFORM_NORMAL;
+}
+// Copy the upright rect [tl, br] (normalized) of `src`, a picture turned by `t`,
+// into the whole of `dst` (w × h). GL state is put back as it was found.
+static bool copyTurned(const SP<Render::ITexture>& src, Vector2D tl, Vector2D br, wl_output_transform t, const SP<Render::IFramebuffer>& dst, int w, int h,
+                       const CBox* into = nullptr) {
+    const auto dtex = dst ? dst->getTexture() : nullptr;
+    if (!src || !dtex || w < 1 || h < 1 || !turnProgram())
+        return false;
+    GLint prevProg = 0, prevVao = 0, prevBuf = 0, prevFb = 0, prevTex = 0, prevActive = 0, vp[4] = {};
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuf);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFb);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    const GLboolean blend = glIsEnabled(GL_BLEND), scissor = glIsEnabled(GL_SCISSOR_TEST);
+
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dtex->m_texID, 0);
+    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (ok) {
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        // `into`: only that part of `dst`, the rest cleared (a picture inside a
+        // square tile; row 0 is the top, as above).
+        if (into) {
+            glViewport(0, 0, w, h);
+            glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glViewport((GLint)std::lround(into->x), (GLint)std::lround(into->y), (GLsizei)std::lround(into->w), (GLsizei)std::lround(into->h));
+        } else
+            glViewport(0, 0, w, h);
+        glUseProgram(g_turnProg);
+        glBindTexture(GL_TEXTURE_2D, src->m_texID);
+        glUniform1i(g_turnTexLoc, 0);
+        // The four corners: clip-space position, then where that corner of the
+        // upright rect lies in the turned picture. Hyprland keeps a picture's TOP
+        // row at v = 0 of its framebuffer (row 0): so the top of what is written
+        // goes to clip y = -1, and a point's v is read as it is — no flip either
+        // way (one flip on each side cancelled on a whole picture and cut a part
+        // from the mirrored place).
+        const Vector2D corners[4] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+        float          verts[16];
+        for (int i = 0; i < 4; ++i) {
+            const Vector2D c  = corners[i];
+            const Vector2D up = {tl.x + (br.x - tl.x) * c.x, tl.y + (br.y - tl.y) * c.y};
+            const Vector2D tc = turnedOf(t, up);
+            verts[i * 4 + 0]  = (float)(c.x * 2.0 - 1.0);
+            verts[i * 4 + 1]  = (float)(c.y * 2.0 - 1.0);
+            verts[i * 4 + 2]  = (float)tc.x;
+            verts[i * 4 + 3]  = (float)tc.y;
+        }
+        glBindVertexArray(g_turnVao);
+        glBindBuffer(GL_ARRAY_BUFFER, g_turnVbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_DYNAMIC_DRAW);
+        glEnableVertexAttribArray(g_turnPosLoc);
+        glVertexAttribPointer(g_turnPosLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray(g_turnTcLoc);
+        glVertexAttribPointer(g_turnTcLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        ok = glGetError() == GL_NO_ERROR;
+        if (getenv("WAVEVIEW_DUMP_DECK"))
+            trace("turn: copy t=%d tl=%.3f,%.3f br=%.3f,%.3f dst=%dx%d into=%s tc0=%.3f,%.3f tc3=%.3f,%.3f src=%.0fx%.0f ok=%d", (int)t, tl.x, tl.y, br.x, br.y, w, h,
+                  into ? std::format("{:.0f},{:.0f},{:.0f},{:.0f}", into->x, into->y, into->w, into->h).c_str() : "-", verts[2], verts[3], verts[14], verts[15],
+                  src->m_size.x, src->m_size.y, (int)ok);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, prevFb);
+    glDeleteFramebuffers(1, &fbo);
+    glBindTexture(GL_TEXTURE_2D, prevTex);
+    glActiveTexture(prevActive);
+    glBindVertexArray(prevVao);
+    glBindBuffer(GL_ARRAY_BUFFER, prevBuf);
+    glUseProgram(prevProg);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    if (blend)
+        glEnable(GL_BLEND);
+    if (scissor)
+        glEnable(GL_SCISSOR_TEST);
+    return ok;
+}
+static bool prepCapture(const SP<Render::IFramebuffer>& fb, double w, double h, PHLMONITOR m);
+// A capture of a turned screen, turned upright in place: `fb` becomes a
+// framebuffer of the screen's upright size holding the picture as it is seen.
+// Nothing for an upright screen.
+static void turnUpright(SP<Render::IFramebuffer>& fb, PHLMONITOR m) {
+    if (!screenTurned(m) || !fb || !fb->getTexture())
+        return;
+    auto up = g_pHyprRenderer->createFB("waveview-upright");
+    if (!prepCapture(up, m->m_transformedSize.x, m->m_transformedSize.y, m))
+        return;
+    if (!copyTurned(fb->getTexture(), {0, 0}, {1, 1}, m->m_transform, up, (int)m->m_transformedSize.x, (int)m->m_transformedSize.y)) {
+        trace("turn: could not turn a capture of %s upright", m->m_name.c_str());
+        up->release();
+        return;
+    }
+    fb->release();
+    fb = up;
+}
+// The size a capture of `m` has once upright: its turned size for a turned screen.
+static Vector2D uprightSize(PHLMONITOR m) {
+    return screenTurned(m) ? m->m_transformedSize : m->m_pixelSize;
 }
 
 class CUVResetElement : public IPassElement {
@@ -1505,6 +1719,7 @@ static void captureBackdrop(PHLMONITOR m, const CBox& monbox) {
 
     g_pHyprRenderer->m_renderData.blockScreenShader = true;
     g_pHyprRenderer->endRender();
+    turnUpright(g_bgFB, m);
 }
 
 // Slice each mapped window out of its workspace snapshot into its own small FB,
@@ -1691,7 +1906,14 @@ static void captureWindows(PHLMONITOR m, TileMask mask = ALL_TILES) {
             fresh = true;
         }
 
-        if (fresh) {
+        if (fresh && screenTurned(m)) {
+            // A turned screen: the snapshot is upright already (`turnUpright`),
+            // and a render pass on the turned screen would cut the crop from the
+            // wrong corner of its turned work buffer — so the crop is copied
+            // straight out of the upright picture.
+            copyTurned(srcTex, uvTL, uvBR, WL_OUTPUT_TRANSFORM_NORMAL, cw.fb, fbw, fbh);
+            mipmapFB(cw.fb);
+        } else if (fresh) {
             CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
             g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, cw.fb);
             glClearColor(0.0F, 0.0F, 0.0F, 0.0F); // transparent: only the window's pixels
@@ -1961,7 +2183,7 @@ static void captureWorkspacesOn(PHLMONITOR m, TileMask mask) {
         }
         const bool collage = g_tileSpread[i].on;
         if (!(mask & (TileMask{1} << i)) && g_tileCaptured[i] &&
-            (collage || (fb && fb->m_size == monbox.size() && fb->m_drmFormat == (m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888))))
+            (collage || (fb && fb->m_size == uprightSize(m) && fb->m_drmFormat == (m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888))))
             continue; // not dirty: last photograph stands
         if (collage) {
             // A collage tile is drawn from its SOLOS alone (every window
@@ -1995,6 +2217,7 @@ static void captureWorkspacesOn(PHLMONITOR m, TileMask mask) {
 
             g_pHyprRenderer->m_renderData.blockScreenShader = true;
             g_pHyprRenderer->endRender();
+            turnUpright(fb, m); // (a turned screen's picture stands up: see `turnUpright`)
         }
         g_tileCaptured[i] = true;
 
@@ -2342,16 +2565,20 @@ static void captureSolosForTile(PHLMONITOR m, int tile, const CBox& monbox) {
             sc->fb = g_pHyprRenderer->createFB("waveview-solo");
         prepCapture(sc->fb, fbw, fbh, m);
 
-        g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, sc->fb);
-        glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
-        glClear(GL_COLOR_BUFFER_BIT);
-        Render::GL::CHyprOpenGLImpl::STextureRenderData td;
-        td.allowCustomUV               = true;
-        td.primarySurfaceUVTopLeft     = Vector2D(u0, v0);
-        td.primarySurfaceUVBottomRight = Vector2D(u1, v1);
-        Render::GL::g_pHyprOpenGL->renderTexture(srcTex, CBox{0.0, 0.0, (double)fbw, (double)fbh}, td);
-        g_pHyprRenderer->m_renderData.blockScreenShader = true;
-        g_pHyprRenderer->endRender();
+        if (screenTurned(m)) // (cut straight out of the turned picture, upright: see `turnUpright`)
+            copyTurned(srcTex, {u0, v0}, {u1, v1}, m->m_transform, sc->fb, fbw, fbh);
+        else {
+            g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, sc->fb);
+            glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+            glClear(GL_COLOR_BUFFER_BIT);
+            Render::GL::CHyprOpenGLImpl::STextureRenderData td;
+            td.allowCustomUV               = true;
+            td.primarySurfaceUVTopLeft     = Vector2D(u0, v0);
+            td.primarySurfaceUVBottomRight = Vector2D(u1, v1);
+            Render::GL::g_pHyprOpenGL->renderTexture(srcTex, CBox{0.0, 0.0, (double)fbw, (double)fbh}, td);
+            g_pHyprRenderer->m_renderData.blockScreenShader = true;
+            g_pHyprRenderer->endRender();
+        }
         mipmapFB(sc->fb);
     }
 }
@@ -2502,6 +2729,10 @@ static void captureSpreadTextures(PHLMONITOR m, bool alsoBackdrop) {
             sw.fb = g_pHyprRenderer->createFB("waveview-spread-win");
         prepCapture(sw.fb, fbw, fbh, m);
 
+        if (screenTurned(m)) { // (cut straight out of the turned picture, upright: see `turnUpright`)
+            copyTurned(srcTex, {u0, v0}, {u1, v1}, m->m_transform, sw.fb, fbw, fbh);
+            continue;
+        }
         g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, sw.fb);
         glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -3771,7 +4002,11 @@ static void drawOverview(PHLMONITOR rm, float p, float pl, int zoomTile) {
             if (!tex || tex->m_size.x < 1)
                 continue;
             const double padX = 8.0 * sc, padY = 4.0 * sc, in = 8.0 * sc;
-            const CBox   plate{tiles[t].x + in, tiles[t].y + in, tex->m_size.x + 2.0 * padX, tex->m_size.y + 2.0 * padY};
+            // On the desk's own corner: a desk of another shape (a turned
+            // screen's, standing in a wide tile) is a seat in the middle of
+            // its tile, and a word at the tile's corner stood in the void.
+            const Rect   seat = tileSeat(m, tiles[t], tileMon(t) ? tileMon(t) : m);
+            const CBox   plate{seat.x + in, seat.y + in, tex->m_size.x + 2.0 * padX, tex->m_size.y + 2.0 * padY};
             renderRect(plate, CHyprColor(0.0, 0.0, 0.0, 0.45 * ta), (int)std::lround(plate.h / 2.0));
             CTexPassElement::SRenderData td;
             td.tex     = tex;
@@ -3811,6 +4046,7 @@ static bool snapshotForSlide(PHLMONITOR d) {
     drawOverview(d, g_lastDrawP, g_lastDrawPl, g_zoomTile);
     g_pHyprRenderer->m_renderData.blockScreenShader = true;
     g_pHyprRenderer->endRender();
+    turnUpright(g_slideFb, d);
     g_snapshotting = false;
     g_capturing    = false;
     return true;
@@ -7263,6 +7499,16 @@ static int64_t deskFurther(int64_t id, PHLMONITOR from, PHLMONITOR to) {
 static bool bringHere(int64_t id, PHLMONITOR to) {
     if (!to || id < 1)
         return false;
+    // The stage's desk stays on the stage's screen: asked for from another
+    // screen, the keyboard goes over to it there instead (as Hyprland's own
+    // "go to that desk" does for a desk another screen shows).
+    if (stageDesk(id) && to->m_name != g_stageMon) {
+        trace("bring %lld: the stage's desk stays on %s", (long long)id, g_stageMon.c_str());
+        if (const auto ws = g_pCompositor->getWorkspaceByID(id))
+            if (const auto w = ws->getLastFocusedWindow())
+                Desktop::focusState()->fullWindowFocus(w, Desktop::FOCUS_REASON_OTHER);
+        return false;
+    }
     auto ws = g_pCompositor->getWorkspaceByID(id);
     if (!ws)
         ws = g_pCompositor->createNewWorkspace(id, to->m_id); // (an unknown desk is made on its rule's screen)
@@ -7421,6 +7667,7 @@ static SP<Render::IFramebuffer> deskPicture(PHLMONITOR o, PHLWORKSPACE ws) {
             g_pHyprRenderer->renderWindow(w, o, Time::steadyNow(), true, Render::RENDER_PASS_ALL);
     g_pHyprRenderer->m_renderData.blockScreenShader = true;
     g_pHyprRenderer->endRender();
+    turnUpright(fb, o);
     g_pHyprRenderer->m_bBlockSurfaceFeedback = false;
     g_capturing                              = wasCapturing;
     return fb;
@@ -7495,10 +7742,15 @@ static void drawPushOut(PHLMONITOR fm) {
 static int64_t deskSwipeTarget(PHLWORKSPACE begin, int dir) {
     const int64_t base = blockOf(begin->m_id);
     auto          on   = [&](int64_t n) { return n > base && n <= base + N_TILES; };
-    if (begin->getWindows() > 0)
-        return on(begin->m_id + dir) ? begin->m_id + dir : -1;
+    // (The stage's desk is not there for another screen: stepped over.)
+    if (begin->getWindows() > 0) {
+        int64_t n = begin->m_id + dir;
+        while (on(n) && stageDesk(n))
+            n += dir;
+        return on(n) ? n : -1;
+    }
     for (int64_t n = begin->m_id + dir; on(n); n += dir)
-        if (const auto ws = g_pCompositor->getWorkspaceByID(n); ws && ws->getWindows() > 0)
+        if (const auto ws = g_pCompositor->getWorkspaceByID(n); ws && ws->getWindows() > 0 && !stageDesk(n))
             return n;
     return -1;
 }
@@ -8096,7 +8348,7 @@ static PHLWINDOW windowByAddr(const std::string& addrStr) {
 /// overview's own capture loop, "churned the driver into a progressive mid-drag
 /// slowdown".
 static bool blitAndRead(PHLMONITOR m, SP<Render::IFramebuffer> src, SP<Render::IFramebuffer> out, int size,
-                        double tileAspect, std::vector<uint8_t>& px) {
+                        double tileAspect, std::vector<uint8_t>& px, Vector2D tl = {0.0, 0.0}, Vector2D br = {1.0, 1.0}) {
     const auto srcTex = src ? src->getTexture() : nullptr;
     if (!srcTex)
         return false;
@@ -8129,7 +8381,11 @@ static bool blitAndRead(PHLMONITOR m, SP<Render::IFramebuffer> src, SP<Render::I
     // `source / tile` — after the tile's stretch that lands back at the source's
     // true aspect. What is left over stays transparent and the tile's own dark
     // body shows through, which is the right backdrop anyway.
-    const double srcA  = srcTex->m_size.y > 0 ? (double)srcTex->m_size.x / (double)srcTex->m_size.y : 1.0;
+    // A turned screen's `src` is its turned picture, `tl`–`br` the upright part
+    // wanted (see `turnUpright`): the shape is that part's, as seen.
+    const double srcA = screenTurned(m) ? ((br.x - tl.x) * m->m_transformedSize.x) / std::max(1.0, (br.y - tl.y) * m->m_transformedSize.y) :
+        srcTex->m_size.y > 0            ? (double)srcTex->m_size.x / (double)srcTex->m_size.y :
+                                          1.0;
     const double want  = tileAspect > 0.0 ? srcA / tileAspect : 1.0;
     double       destW = size, destH = size;
     if (want >= 1.0)
@@ -8139,18 +8395,60 @@ static bool blitAndRead(PHLMONITOR m, SP<Render::IFramebuffer> src, SP<Render::I
     const CBox dest{(size - destW) / 2.0, (size - destH) / 2.0, destW, destH};
 
     CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
-    // SIMPLE: straight into `out`, converted into what it says it is (sRGB). The
-    // full fake render goes through the screen's work buffer and copies it raw:
-    // on an HDR screen that is linear 16-bit, read back as if sRGB.
-    g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, out, true);
-    glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
-    glClear(GL_COLOR_BUFFER_BIT);
-    Render::GL::CHyprOpenGLImpl::STextureRenderData td;
-    Render::GL::g_pHyprOpenGL->renderTexture(srcTex, dest, td);
-    g_pHyprRenderer->m_renderData.blockScreenShader = true;
-    // endRender first: the render pass is not submitted until it runs, so
-    // anything read before it is the cleared framebuffer, not the blit.
-    g_pHyprRenderer->endRender();
+    // A TURNED screen: a render pass on it draws turned. The part wanted is cut
+    // out upright first (same format, same colour description), then drawn into
+    // `out` by an UPRIGHT screen's pass, which converts its colours to sRGB as
+    // for any other screen (an HDR screen's picture is not sRGB). No upright
+    // screen at all: copied straight in, colours as they are.
+    SP<Render::IFramebuffer> upright;
+    PHLMONITOR               drawOn  = m;
+    auto                     drawTex = srcTex;
+    if (screenTurned(m)) {
+        for (const auto& mon : g_pCompositor->m_monitors)
+            if (mon && mon->m_enabled && !screenTurned(mon) && !mon->m_name.starts_with("FALLBACK")) {
+                drawOn = mon;
+                break;
+            }
+        const int uw = std::max(1, (int)std::lround((br.x - tl.x) * m->m_transformedSize.x));
+        const int uh = std::max(1, (int)std::lround((br.y - tl.y) * m->m_transformedSize.y));
+        if (drawOn != m) {
+            upright = g_pHyprRenderer->createFB("waveview-deck-upright");
+            if (prepCapture(upright, uw, uh, m) && copyTurned(srcTex, tl, br, m->m_transform, upright, uw, uh)) {
+                mipmapFB(upright);
+                drawTex = upright->getTexture();
+            } else {
+                upright->release();
+                upright.reset();
+                drawOn = m;
+            }
+        }
+    }
+    if (drawOn == m && screenTurned(m)) {
+        copyTurned(srcTex, tl, br, m->m_transform, out, size, size, &dest);
+    } else if (drawOn != m) {
+        g_pHyprRenderer->beginRender(drawOn, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, out, true);
+        glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+        glClear(GL_COLOR_BUFFER_BIT);
+        Render::GL::CHyprOpenGLImpl::STextureRenderData td;
+        Render::GL::g_pHyprOpenGL->renderTexture(drawTex, dest, td);
+        g_pHyprRenderer->m_renderData.blockScreenShader = true;
+        g_pHyprRenderer->endRender();
+        if (upright)
+            upright->release();
+    } else {
+        // SIMPLE: straight into `out`, converted into what it says it is (sRGB). The
+        // full fake render goes through the screen's work buffer and copies it raw:
+        // on an HDR screen that is linear 16-bit, read back as if sRGB.
+        g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, out, true);
+        glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+        glClear(GL_COLOR_BUFFER_BIT);
+        Render::GL::CHyprOpenGLImpl::STextureRenderData td;
+        Render::GL::g_pHyprOpenGL->renderTexture(srcTex, dest, td);
+        g_pHyprRenderer->m_renderData.blockScreenShader = true;
+        // endRender first: the render pass is not submitted until it runs, so
+        // anything read before it is the cleared framebuffer, not the blit.
+        g_pHyprRenderer->endRender();
+    }
 
     if (mipped) {
         srcTex->minFilter = prevMin;
@@ -8490,7 +8788,10 @@ static int captureDeckToDir(const std::string& addrsCsv, int size, double tileAs
         const int  ph  = (int)std::round(box.h * m->m_scale);
         if (pw < 1 || ph < 1)
             continue;
-        if (!prepCapture(scratch, pw, ph, m))
+        // A turned screen draws a render pass turned: the window goes at the
+        // upright top left of a whole-screen picture, cut out upright after.
+        const bool turned = screenTurned(m);
+        if (!prepCapture(scratch, turned ? m->m_pixelSize.x : pw, turned ? m->m_pixelSize.y : ph, m))
             continue;
 
         CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
@@ -8506,7 +8807,13 @@ static int captureDeckToDir(const std::string& addrsCsv, int size, double tileAs
         g_pHyprRenderer->endRender();
         g_pHyprRenderer->m_bBlockSurfaceFeedback = false;
 
-        if (!blitAndRead(m, scratch, out, size, tileAspect, px))
+        const Vector2D cutBR = turned ? Vector2D{std::min(1.0, pw / m->m_transformedSize.x), std::min(1.0, ph / m->m_transformedSize.y)} : Vector2D{1.0, 1.0};
+        if (turned && getenv("WAVEVIEW_DUMP_DECK")) { // (rigs: the whole upright picture the window was cut from)
+            std::vector<uint8_t> whole;
+            if (blitAndRead(m, scratch, out, size, m->m_transformedSize.x / m->m_transformedSize.y, whole))
+                writeRaw(dir + "/whole-" + want.addr + ".rgba", whole);
+        }
+        if (!blitAndRead(m, scratch, out, size, tileAspect, px, {0.0, 0.0}, cutBR))
             continue;
         if (writeRaw(dir + "/" + want.addr + ".rgba", px))
             ++done;
@@ -8583,7 +8890,9 @@ static SP<Render::IFramebuffer> captureCardFly(PHLWINDOW w, PHLMONITOR m, CBox& 
         const int fbw = std::max(1, (int)std::lround(cb.w * m->m_scale));
         const int fbh = std::max(1, (int)std::lround(cb.h * m->m_scale));
         fb            = g_pHyprRenderer->createFB("waveview-minfly");
-        if (prepCapture(fb, fbw, fbh, m)) {
+        if (screenTurned(m) && prepCapture(fb, fbw, fbh, m)) {
+            copyTurned(srcTex, {u0, v0}, {u1, v1}, m->m_transform, fb, fbw, fbh); // (upright: see `turnUpright`)
+        } else if (prepCapture(fb, fbw, fbh, m)) {
             g_pHyprRenderer->beginRender(m, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, fb);
             glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -9276,6 +9585,14 @@ static int luaResizeSnapped(lua_State* L) {
 // moment something feels stuck (a swipe that bounces back, a pointer that stays
 // hidden): dump it BEFORE reloading — a reload throws the evidence away (the
 // 2026-09-26 swipe bounce died with an unload, twice, unexplained).
+// `hl.plugin.waveview.turn_debug(k)` — which of the square's symmetries a
+// quarter turn takes (rigs calibrating `turnedOf`); -1 = the built-in one.
+static int luaTurnDebug(lua_State* L) {
+    g_turnMap = (int)lua_tointeger(L, 1);
+    trace("turn: map %d", g_turnMap);
+    return 0;
+}
+
 static int luaDebugState(lua_State*) {
     const auto& dc  = g_layoutManager->dragController();
     const auto  foc = Desktop::focusState()->window();
@@ -9446,6 +9763,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addLuaFunction(handle, "waveview", "recapture", luaRecapture);
     HyprlandAPI::addLuaFunction(handle, "waveview", "set_veil", luaSetVeil);
     HyprlandAPI::addLuaFunction(handle, "waveview", "debug_state", luaDebugState);
+    HyprlandAPI::addLuaFunction(handle, "waveview", "turn_debug", luaTurnDebug);
     HyprlandAPI::addLuaFunction(handle, "waveview", "kb_focus", luaKbFocus);
     HyprlandAPI::addLuaFunction(handle, "waveview", "move_snapped", luaMoveSnapped);
     HyprlandAPI::addLuaFunction(handle, "waveview", "resize_snapped", luaResizeSnapped);
@@ -9546,7 +9864,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.46"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.47"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
