@@ -6950,7 +6950,28 @@ static void closeOverview() {
 // underneath it. (Defined with the spread globals near the top — the spread
 // refuses to open over the stage.)
 
+// THE GAME'S SCREEN (2026-12-10, Max playing Counter-Strike 2 on his TCL: the
+// overview opened over the game six times, and each time the game lost the
+// pointer). waverunner says which screen a game fills — its boost's judging,
+// `hl.plugin.waveview.game("DP-1")`, "" when none — and on that screen nothing
+// opens over it: no swipe (the desks' or the overview's), no Super+R, no
+// Mission Control key, no spread. Super+F11 (Game Mode) is the way out. What
+// is already open still closes.
+static std::string g_gameScreen;
+static bool        g_gameSwipe = false; // this swipe began on the game's screen: ignored whole
+static bool        gameHere() {
+    if (g_gameScreen.empty())
+        return false;
+    const auto m = g_pCompositor->getMonitorFromCursor();
+    return m && m->m_name == g_gameScreen;
+}
+
 static void toggle() {
+    // A game fills this screen: nothing opens over it (see gameHere).
+    if (!g_active && !g_spreadActive && gameHere()) {
+        trace("toggle: a game has %s; nothing opens over it", g_gameScreen.c_str());
+        return;
+    }
     // The key (and the second swipe) names its destination: the overview.
     // A spread on screen folds instantly underneath it — the overview's
     // open-zoom starts from the current workspace anyway, so the hand-off
@@ -7103,6 +7124,14 @@ static bool   ownsSwipe(int fingers) {
 // compositor's workspace-swipe never engages underneath (a sideways 3/4-finger
 // swipe would drag the real workspaces behind the overview).
 static void onSwipeBegin(IPointer::SSwipeBeginEvent e, Event::SCallbackInfo& info) {
+    // A game fills this screen: the whole gesture is nobody's — not the
+    // overview's, not the desks', not Hyprland's (see gameHere).
+    g_gameSwipe = (e.fingers == 3 || e.fingers == 4) && !g_active && !g_spreadActive && gameHere();
+    if (g_gameSwipe) {
+        info.cancelled = true;
+        trace("SWIPE begin f=%d on %s, a game's: ignored", (int)e.fingers, g_gameScreen.c_str());
+        return;
+    }
     g_swipeFingers = e.fingers;
     g_swipeAcc     = Vector2D(0.0, 0.0);
     g_swipeFired   = false;
@@ -7185,6 +7214,10 @@ static bool claimedSideways() {
 // A gesture that went SIDEWAYS first belongs to whoever owns that axis and is
 // latched away from all of this — see [`claimedSideways`].
 static void onSwipeUpdate(IPointer::SSwipeUpdateEvent e, Event::SCallbackInfo& info) {
+    if (g_gameSwipe) {
+        info.cancelled = true;
+        return;
+    }
     if (g_active || g_spreadActive)
         info.cancelled = true; // overview/spread owns the trackpad while open
     // The stage owns the trackpad — but only while it is the thing on screen.
@@ -7326,6 +7359,11 @@ static void onSwipeUpdate(IPointer::SSwipeUpdateEvent e, Event::SCallbackInfo& i
 }
 
 static void onSwipeEnd(IPointer::SSwipeEndEvent, Event::SCallbackInfo& info) {
+    if (g_gameSwipe) {
+        g_gameSwipe   = false;
+        info.cancelled = true;
+        return;
+    }
     if (g_active || g_stageGesture || g_spreadActive || ownsSwipe(g_swipeFingers))
         info.cancelled = true;
     if (g_deskSwiping) {
@@ -8244,6 +8282,15 @@ static void onKey(IKeyboard::SKeyEvent e, Event::SCallbackInfo& info) {
 
 static int luaToggle(lua_State*) {
     toggle();
+    return 0;
+}
+
+// `hl.plugin.waveview.game("DP-1")` — the screen a game fills now (waverunner's
+// boost judging, boost.rs); "" or nothing: none (see gameHere).
+static int luaGame(lua_State* L) {
+    const char* s = lua_tostring(L, 1);
+    g_gameScreen  = s ? s : "";
+    trace("game: %s", g_gameScreen.empty() ? "no screen" : g_gameScreen.c_str());
     return 0;
 }
 
@@ -9395,6 +9442,10 @@ static int luaStageReady(lua_State*) {
 //   spread up       → the overview (the same escalation as the second swipe)
 //   overview up     → close
 static int luaCycle(lua_State*) {
+    if (!g_active && !g_spreadActive && gameHere()) {
+        trace("cycle: a game has %s; nothing opens over it", g_gameScreen.c_str());
+        return 0;
+    }
     if (g_active && g_animTarget >= 0.5f) {
         closeOverview();
         return 0;
@@ -9439,6 +9490,10 @@ static int luaSpreadApp(lua_State* L) {
 }
 
 static int luaSpread(lua_State*) {
+    if (!g_active && !g_spreadActive && gameHere()) {
+        trace("spread: a game has %s; nothing opens over it", g_gameScreen.c_str());
+        return 0;
+    }
     if (!g_active && !g_spreadActive && g_animTarget < 0.5f) {
         const auto m = g_pCompositor->getMonitorFromCursor();
         if (wsNeedsSpread(m)) {
@@ -9753,6 +9808,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     // happens at keypress (plugin loads after config eval):
     //   hl.bind(mainMod .. " + G", function() hl.plugin.waveview.toggle() end)
     HyprlandAPI::addLuaFunction(handle, "waveview", "toggle", luaToggle);
+    HyprlandAPI::addLuaFunction(handle, "waveview", "game", luaGame);
     HyprlandAPI::addLuaFunction(handle, "waveview", "bring", luaBring);
     HyprlandAPI::addLuaFunction(handle, "waveview", "own_swipe", luaOwnSwipe);
     HyprlandAPI::addLuaFunction(handle, "waveview", "seed_desks", luaSeed);
@@ -9864,7 +9920,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.47"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.48"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
