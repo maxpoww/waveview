@@ -6965,10 +6965,17 @@ static bool        gameHere() {
     const auto m = g_pCompositor->getMonitorFromCursor();
     return m && m->m_name == g_gameScreen;
 }
+// Something of ours is UP (open, not on its way out): a key or a swipe then
+// closes or steps it as before. Closed — or closing: the overview stays
+// g_active through its whole closing zoom — nothing opens over a game (review
+// of 2.48: Super+R pressed during the close turned it round over the game).
+static bool oursUp() {
+    return (g_active && g_animTarget >= 0.5f) || (g_spreadActive && g_spreadTarget >= 0.5f);
+}
 
 static void toggle() {
     // A game fills this screen: nothing opens over it (see gameHere).
-    if (!g_active && !g_spreadActive && gameHere()) {
+    if (!oursUp() && gameHere()) {
         trace("toggle: a game has %s; nothing opens over it", g_gameScreen.c_str());
         return;
     }
@@ -7126,9 +7133,18 @@ static bool   ownsSwipe(int fingers) {
 static void onSwipeBegin(IPointer::SSwipeBeginEvent e, Event::SCallbackInfo& info) {
     // A game fills this screen: the whole gesture is nobody's — not the
     // overview's, not the desks', not Hyprland's (see gameHere).
-    g_gameSwipe = (e.fingers == 3 || e.fingers == 4) && !g_active && !g_spreadActive && gameHere();
+    g_gameSwipe = (e.fingers == 3 || e.fingers == 4) && !oursUp() && gameHere();
     if (g_gameSwipe) {
         info.cancelled = true;
+        // (Nothing of an earlier gesture is left standing for this one.)
+        g_swipeFingers   = e.fingers;
+        g_swipeAcc       = Vector2D(0.0, 0.0);
+        g_swipeFired     = false;
+        g_swipeLive      = false;
+        g_stageGesture   = false;
+        g_stageSwipe     = false;
+        g_stageSwipeDx   = 0.0;
+        g_stageSwipeSent = 0.0;
         trace("SWIPE begin f=%d on %s, a game's: ignored", (int)e.fingers, g_gameScreen.c_str());
         return;
     }
@@ -9442,7 +9458,7 @@ static int luaStageReady(lua_State*) {
 //   spread up       → the overview (the same escalation as the second swipe)
 //   overview up     → close
 static int luaCycle(lua_State*) {
-    if (!g_active && !g_spreadActive && gameHere()) {
+    if (!oursUp() && gameHere()) {
         trace("cycle: a game has %s; nothing opens over it", g_gameScreen.c_str());
         return 0;
     }
@@ -9477,6 +9493,11 @@ static int luaSpreadApp(lua_State* L) {
     const char* cls = lua_tostring(L, 1);
     if (!cls || !*cls || g_active || stagedOn(g_pCompositor->getMonitorFromCursor()))
         return 0;
+    // (Over a game: nothing — the spread would take its pointer, gameHere.)
+    if (gameHere()) {
+        trace("spread_app: a game has %s; nothing opens over it", g_gameScreen.c_str());
+        return 0;
+    }
     if (g_spreadActive)
         snapCloseSpread(false);
     std::string c = cls;
@@ -9490,7 +9511,7 @@ static int luaSpreadApp(lua_State* L) {
 }
 
 static int luaSpread(lua_State*) {
-    if (!g_active && !g_spreadActive && gameHere()) {
+    if (!oursUp() && gameHere()) {
         trace("spread: a game has %s; nothing opens over it", g_gameScreen.c_str());
         return 0;
     }
@@ -9920,7 +9941,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.48"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.49"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
