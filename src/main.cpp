@@ -516,6 +516,8 @@ static void captureSolosForTile(PHLMONITOR m, int tile, const CBox& monbox);    
 // hidden pointer is the worst thing to leave behind.
 static PHLWINDOWREF g_warpWin;              // the window focused when we opened
 static bool         g_warpPending = false;  // still owed a warp this open
+static bool         g_warpLaterArmed = false; // the owed warp is queued for right after this frame
+static UP<SEventLoopDoLaterLock> g_warpLaterLock;
 static bool         g_warpHidCursor = false; // we are the ones hiding it
 static Vector2D     g_warpFromCursor;       // where the pointer sat at open
 // Deliberate pointer motion during the zoom cancels the warp: if the hand is
@@ -559,6 +561,8 @@ static bool ownInput(std::vector<uint32_t>& owned, uint32_t code, bool pressed) 
 static Time::steady_tp g_swipeEndAt{};
 static constexpr auto  SWIPE_SETTLE = std::chrono::milliseconds(300);
 
+static void cursorOutsideFrame(std::function<void()> fn); // see g_inFrame: a cursor change never runs mid-frame
+
 // Show the pointer again if the open warp hid it. Idempotent, and safe to call
 // from any path that ends the pending state (warp done, cancelled, overview
 // closed) — whoever gets there first restores it.
@@ -566,7 +570,7 @@ static void endWarpHide() {
     if (!g_warpHidCursor)
         return;
     g_warpHidCursor = false;
-    g_pHyprRenderer->setCursorHidden(false);
+    cursorOutsideFrame([] { g_pHyprRenderer->setCursorHidden(false); });
 }
 
 // Pointer interaction, all in "draw space" (whole monitor = [0,0,transformedSize]).
@@ -593,6 +597,46 @@ static bool         g_buttonHeld = false;
 // (2026-11-18, a press held as the opening zoom landed, whose warp began a
 // drag from inside the frame). The live timer and real motion do that work.
 static bool         g_inFrame = false;
+// ⛔ Nor may the POINTER'S PICTURE change inside a frame. With a hardware
+// cursor (the plane most laptops' Intel GPUs give it; the dev box draws its
+// pointer in software, so it never met this) Hyprland redraws the pointer's
+// picture the moment its shape changes or it is shown again — a whole
+// begin/endRender of its own, which leaves the frame being drawn without its
+// monitor: the next window in that frame read a dead one, Hyprland SEGV in
+// CMonitor::useFP16, and the session came back at the lock screen (ASUS
+// X550LC, 2026-12-13: EVERY open of the overview with a window to land on —
+// the open warp dressed the pointer from inside the frame). Inside our render
+// hook a shape or a show is only noted, in order, and done right after the
+// frame; anywhere else at once (after anything still noted, so the order
+// stays the order asked).
+static std::vector<std::function<void()>> g_cursorLater;
+static UP<SEventLoopDoLaterLock>         g_cursorLaterLock;
+static bool                              g_cursorLaterArmed = false;
+static void                              flushCursorLater() {
+    g_cursorLaterArmed = false;
+    auto fns           = std::move(g_cursorLater);
+    g_cursorLater.clear();
+    for (auto& fn : fns)
+        fn();
+}
+static void cursorOutsideFrame(std::function<void()> fn) {
+    if (!g_inFrame) {
+        flushCursorLater();
+        fn();
+        return;
+    }
+    g_cursorLater.push_back(std::move(fn));
+    if (g_cursorLaterArmed || !g_pEventLoopManager)
+        return;
+    g_cursorLaterArmed = true;
+    g_cursorLaterLock  = g_pEventLoopManager->doLaterLock([] { flushCursorLater(); });
+}
+static void setCursorName(const std::string& name) {
+    cursorOutsideFrame([name] {
+        if (g_pCursorManager)
+            g_pCursorManager->setCursorFromName(name);
+    });
+}
 // Left presses swallowed while a gesture was in flight (a second pointing
 // device): each one's release is swallowed too, and the button stays owned
 // for the gesture's own release (one BTN_LEFT, two hands — 2026-11-18).
@@ -5175,7 +5219,7 @@ static void resetEdgeCursor() {
     g_edgeWin.reset();
     g_edgeCorner = Layout::CORNER_NONE;
     if (!g_edgeShape.empty()) {
-        g_pCursorManager->setCursorFromName("left_ptr");
+        setCursorName("left_ptr");
         g_edgeShape.clear();
     }
 }
@@ -5227,7 +5271,7 @@ static void reassertOverviewCursor() {
               g_edgeShape.empty() ? "left_ptr" : g_edgeShape.c_str());
     }
     g_pInputManager->m_borderIconDirection = BORDERICON_NONE;
-    g_pCursorManager->setCursorFromName(g_edgeShape.empty() ? "left_ptr" : g_edgeShape);
+    setCursorName(g_edgeShape.empty() ? "left_ptr" : g_edgeShape);
 }
 
 static void setOverviewCursor(const char* shape, bool force = false) {
@@ -5243,7 +5287,7 @@ static void setOverviewCursor(const char* shape, bool force = false) {
         if (force || !g_edgeShape.empty()) {
             if (!g_edgeShape.empty())
                 trace("shape '%s' -> left_ptr%s", g_edgeShape.c_str(), force ? " (forced)" : "");
-            g_pCursorManager->setCursorFromName("left_ptr");
+            setCursorName("left_ptr");
             g_edgeShape.clear();
         }
         return;
@@ -5251,7 +5295,7 @@ static void setOverviewCursor(const char* shape, bool force = false) {
     if (force || g_edgeShape != shape) {
         if (g_edgeShape != shape)
             trace("shape '%s' -> '%s'", g_edgeShape.empty() ? "left_ptr" : g_edgeShape.c_str(), shape);
-        g_pCursorManager->setCursorFromName(shape);
+        setCursorName(shape);
         g_edgeShape = shape;
     }
 }
@@ -6438,8 +6482,18 @@ static void onRender(eRenderStage stage) {
     // itself — `m` here is whichever head is currently rendering.)
     // …and every window has reached its seat: from the stage the reveal plays
     // AFTER the zoom, and a warp at the zoom's landing aimed at a pre-spread box.
-    if (g_warpPending && g_anim >= g_animTarget && (g_openBlend >= 1.0f || !openHasAct1()))
-        warpToOpeningWindow();
+    // Right AFTER this frame, never inside it: the warp moves the pointer and
+    // dresses it (see g_inFrame — on a hardware cursor, doing it here killed
+    // the compositor). Queued once however many frames see it owed; a press or
+    // a close in between has already dropped `g_warpPending`.
+    if (g_warpPending && !g_warpLaterArmed && g_anim >= g_animTarget && (g_openBlend >= 1.0f || !openHasAct1()) && g_pEventLoopManager) {
+        g_warpLaterArmed = true;
+        g_warpLaterLock  = g_pEventLoopManager->doLaterLock([] {
+            g_warpLaterArmed = false;
+            if (g_warpPending)
+                warpToOpeningWindow();
+        });
+    }
 
     // Keep frames coming while the zoom — or the landing glide, or the open's
     // reveal (which outlives the zoom from the stage) — still moves.
@@ -7093,7 +7147,7 @@ static void toggle() {
         // needs one), and the motion-cancel delays the natural re-arm —
         // "overview opens sometimes with no pointer". Unhide and pin the
         // default arrow for the overview's lifetime.
-        g_pHyprRenderer->setCursorHidden(false);
+        cursorOutsideFrame([] { g_pHyprRenderer->setCursorHidden(false); });
         // Through the one owner, forced: the overview is taking the pointer
         // over, and whatever shape the desktop had on it (a resize arrow from
         // a window edge, a client's caret) is not ours and must not survive
@@ -7105,7 +7159,7 @@ static void toggle() {
         // `endWarpHide` runs.
         if (g_warpPending) {
             g_warpHidCursor = true;
-            g_pHyprRenderer->setCursorHidden(true);
+            cursorOutsideFrame([] { g_pHyprRenderer->setCursorHidden(true); });
         }
         if (g_liveTimer)
             g_liveTimer->updateTimeout(REFRESH_MS);
@@ -9941,7 +9995,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.49"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.50"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -9968,6 +10022,12 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_warpPending  = false;
     g_warpWin.reset();
     endWarpHide();
+    // Nothing of ours may run after we are gone: what a frame noted for the
+    // pointer is done now, and the queued calls (our code) are taken back.
+    flushCursorLater();
+    g_cursorLaterLock.reset();
+    g_warpLaterLock.reset();
+    g_warpLaterArmed = false;
     g_active     = false;
     repinAfterMap(false); // unloaded with the map up: nothing may stay unpinned behind us
     g_animTarget = 0.0f;
