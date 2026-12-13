@@ -512,9 +512,13 @@ void CGolemBar::syncHidden() {
         PMONITOR->m_scheduledRecalc = true;
     // Going back into the layout takes the bar out from under the pointer with
     // no motion to notice it — give the arrow back now, or the grab hand sticks
-    // until the pointer happens to cross another bar.
+    // until the pointer happens to cross another bar. DEFERRED (2.51): this is
+    // `draw()`, inside the frame, and on a HARDWARE cursor a shape set here
+    // renders the cursor's own buffer mid-frame — the frame loses its monitor
+    // and the compositor falls over (2.50's crash, see `cursorOutsideFrame` in
+    // main.cpp; found by an audit of every in-frame path, 2026-12-13).
     if (m_hidden)
-        releaseCursorIfOwner();
+        releaseCursorIfOwnerLater();
     // The frame is translucent only while the window floats, so the tint
     // arrives and leaves with the bar itself.
     syncFloatTint();
@@ -948,6 +952,20 @@ void CGolemBar::releaseCursorIfOwner() {
         return;
     g_barCursorOwner = nullptr;
     setBarCursor(nullptr);
+}
+
+// The same hand-back from INSIDE A FRAME (`syncHidden` by way of `draw()`):
+// only the deferred apply, never `setCursorFromName` on the spot — on a
+// hardware cursor that runs `renderHWCursorBuffer`'s fake render in the middle
+// of the frame (2.51; the rule is main.cpp's `cursorOutsideFrame`).
+void CGolemBar::releaseCursorIfOwnerLater() {
+    if (g_barCursorOwner != this)
+        return;
+    g_barCursorOwner = nullptr;
+    if (g_barCursor.empty())
+        return;
+    g_barCursor.clear();
+    applyBarCursorLater(); // the arrow, after the frame (it reads the cleared shape)
 }
 
 // Where the pointer stands on this bar: on a button, on the strip between

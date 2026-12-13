@@ -518,6 +518,12 @@ static PHLWINDOWREF g_warpWin;              // the window focused when we opened
 static bool         g_warpPending = false;  // still owed a warp this open
 static bool         g_warpLaterArmed = false; // the owed warp is queued for right after this frame
 static UP<SEventLoopDoLaterLock> g_warpLaterLock;
+// The other calls queued for after the frame (2.51): held by a lock each, so
+// the unload can take them back — a plain doLater queued in the iteration of
+// an unload ran our code after the dlclose.
+static UP<SEventLoopDoLaterLock> g_closeNetLock;     // close: a gesture outlived the map
+static UP<SEventLoopDoLaterLock> g_pushSettleLock;   // a push's end, out of the render pass
+static UP<SEventLoopDoLaterLock> g_restoreDesksLock; // a screen plugged in: its desks back
 static bool         g_warpHidCursor = false; // we are the ones hiding it
 static Vector2D     g_warpFromCursor;       // where the pointer sat at open
 // Deliberate pointer motion during the zoom cancels the warp: if the hand is
@@ -6418,7 +6424,7 @@ static void onRender(eRenderStage stage) {
         // changes, cursor warps — is deferred out of it; see g_inFrame.)
         if (g_dragReal || g_resizing) {
             trace("close NET: a gesture outlived the map (dragReal=%d resizing=%d)", (int)g_dragReal, (int)g_resizing);
-            g_pEventLoopManager->doLater([] {
+            g_closeNetLock = g_pEventLoopManager->doLaterLock([] {
                 if (g_dragReal || g_resizing)
                     cancelGesture();
             });
@@ -7819,7 +7825,18 @@ static void drawPushOut(PHLMONITOR fm) {
             continue;
         const auto in = po->in.lock();
         if (!in) {
-            pushOutDrop();
+            // The desk coming in is gone (its workspace destroyed mid-slide).
+            // IN THE FRAME: a framebuffer released here rebinds GL_FRAMEBUFFER
+            // to 0 and the rest of the pass draws into the wrong place (a
+            // blink) — the pictures are parked for the reaper, as the
+            // minimize's are (2.51).
+            for (auto* p : {&g_pushOut, &g_pushOut2}) {
+                if (p->fb)
+                    g_minReap.push_back(p->fb);
+                *p = {};
+            }
+            if (g_minReapTimer)
+                g_minReapTimer->updateTimeout(std::chrono::milliseconds(250));
             return;
         }
         const double W  = fm->m_size.x + *CConfigValue<Config::INTEGER>("general:gaps_workspaces");
@@ -7835,7 +7852,7 @@ static void drawPushOut(PHLMONITOR fm) {
         // push let go short gives the desks back. Outside the render pass.
         if (!g_ds.live && !in->m_renderOffset->isBeingAnimated() && !g_pushOut.finishing) {
             g_pushOut.finishing = true;
-            g_pEventLoopManager->doLater([] {
+            g_pushSettleLock = g_pEventLoopManager->doLaterLock([] {
                 pushSettle();
                 damageAll();
             });
@@ -9929,7 +9946,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         learnScreenNames();
         // Hyprland sends every desk to its rule's screen once the connect is
         // through (queued at the top of CMonitor::onConnect): ours after it.
-        g_pEventLoopManager->doLater([] { restoreDesks(); });
+        g_restoreDesksLock = g_pEventLoopManager->doLaterLock([] { restoreDesks(); });
     });
     learnScreenNames();
     g_swipeBeginListener  = Event::bus()->m_events.gesture.swipe.begin.listen(onSwipeBegin);
@@ -9995,7 +10012,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.50"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.51"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -10028,6 +10045,9 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_cursorLaterLock.reset();
     g_warpLaterLock.reset();
     g_warpLaterArmed = false;
+    g_closeNetLock.reset();
+    g_pushSettleLock.reset();
+    g_restoreDesksLock.reset();
     g_active     = false;
     repinAfterMap(false); // unloaded with the map up: nothing may stay unpinned behind us
     g_animTarget = 0.0f;

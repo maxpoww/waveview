@@ -717,6 +717,8 @@ class CGolemBar : public IHyprWindowDecoration {
 
     /// Give the pointer its arrow back, if this bar is the one holding it.
     void     releaseCursorIfOwner();
+    /// The same from inside a frame (`draw`): deferred, never on the spot.
+    void     releaseCursorIfOwnerLater();
 
     bool     inputIsValid();
     /// The browser floating bare: no bar, but its top corners are still grips
