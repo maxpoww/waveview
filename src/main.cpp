@@ -6740,11 +6740,28 @@ static void onMinReapTimer(SP<CEventLoopTimer>, void*) {
 // idempotent on the dock side; the thumbnail is still on disk).
 static SP<CEventLoopTimer> g_dockWatchTimer;
 static std::pair<ino_t, int64_t> g_dockSockId{0, 0}; // {0,0} until a dock has been seen at all
+// ONE TOKEN for the class and ONE LINE for the title in a `min-add` (the night
+// audit, 2026-12-18): the dock splits the line on spaces, so a class with a space
+// shifted its fields (it took the next word as the picture's path — the dock now
+// builds that path itself), and a title with a line break wrote a second command
+// into the dock's socket.
+static std::string minToken(std::string s) {
+    for (auto& c : s)
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+            c = '_';
+    return s.empty() ? "?" : s;
+}
+static std::string minLine(std::string s) {
+    for (auto& c : s)
+        if (c == '\n' || c == '\r')
+            c = ' ';
+    return s;
+}
 static std::string         minAddLine(const MinRec& r, PHLWINDOW w) {
     const Vector2D sz     = w->m_realSize->goal();
     const double   aspect = sz.y > 0.0 ? sz.x / sz.y : 1.6;
     const auto     cls    = w->fetchClass();
-    return std::format("min-add {} {} {:.4f} {} {}/{}.rgba {}\n", r.addr, r.ws, aspect, cls.empty() ? "?" : cls, minThumbDir(), r.addr, w->m_title);
+    return std::format("min-add {} {} {:.4f} {} {}/{}.rgba {}\n", r.addr, r.ws, aspect, minToken(cls), minThumbDir(), r.addr, minLine(w->m_title));
 }
 static void onDockWatchTimer(SP<CEventLoopTimer> self, void*) {
     struct stat                st{};
@@ -9241,7 +9258,7 @@ void golemMinimize(PHLWINDOW w) {
     // The app's class rides along so the daemon can badge the tile with the
     // small app icon — resolved by class, like running apps match .desktop.
     const std::string land =
-        std::format("min-add {} {} {:.4f} {} {}/{}.rgba {}\n", addr, ws, aspect, cls.empty() ? "?" : cls, dir, addr, w->m_title);
+        std::format("min-add {} {} {:.4f} {} {}/{}.rgba {}\n", addr, ws, aspect, minToken(cls), dir, addr, minLine(w->m_title));
     if (fb) {
         MinFly f{fb, from, to, 0.0f, m, land};
         f.lastT = Time::steadyNow();
