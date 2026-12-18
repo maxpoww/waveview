@@ -455,6 +455,19 @@ pub unsafe extern "C" fn waveview_spread_layout(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_nan_box_never_panics() {
+        // `f64::clamp` panicked on a NaN bound, and a panic out of this
+        // `extern "C"` code aborted the compositor (the night audit, 2026-12-18).
+        let mut r = Rect { x: 10.0, y: 10.0, w: f64::NAN, h: 50.0 };
+        clamp_into(&mut r, 0.0, 0.0, 100.0, 100.0);
+        let mut r = Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 };
+        clamp_into(&mut r, 0.0, 0.0, f64::NAN, f64::NAN);
+        let mut r = Rect { x: 150.0, y: -5.0, w: 20.0, h: 20.0 };
+        clamp_into(&mut r, 0.0, 0.0, 100.0, 100.0);
+        assert_eq!((r.x, r.y), (80.0, 0.0), "a sane box is still kept inside");
+    }
+
     fn map(tile: (f64, f64, f64, f64), mon: (f64, f64, f64, f64), win: (f64, f64, f64, f64)) -> Rect {
         let mut out = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
         unsafe {
