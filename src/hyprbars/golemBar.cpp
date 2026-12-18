@@ -21,6 +21,7 @@
 #include <hyprland/src/managers/CursorManager.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
+#include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/KeybindManager.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <cairo/cairo.h>
@@ -554,6 +555,13 @@ bool CGolemBar::inputIsValid() {
     // its window by a beat would take the session down on the next mouse move.
     // (Upstream checks its config here and the window not at all.)
     if (!validMapped(m_pWindow) || (m_hidden && !bare()))
+        return false;
+
+    // Nothing of a window's bar under the lock screen (the night audit,
+    // 2026-12-18): Hyprland's own decoration input checks the lock, these raw
+    // listeners did not — a click on hyprlock's field where a float's bar lay
+    // was swallowed, on the red disc it CLOSED the window.
+    if (g_pSessionLockManager->isSessionLocked())
         return false;
 
     if (!m_pWindow->m_workspace || !m_pWindow->m_workspace->isVisible() || !g_pInputManager->m_exclusiveLSes.empty() ||

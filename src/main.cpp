@@ -1382,6 +1382,22 @@ static void updateHoverAt(PHLMONITOR m, const Vector2D& c);
 static void keepPointerOn(PHLMONITOR d); // a carried window stays on the map's screen (see `tickEdgeHold`)
 static void reassertOverviewCursor(); // undo the compositor's border icon (defined with the cursor owner)
 static void closeOverview();
+
+// THE LOCK SCREEN OWNS THE INPUT (the night audit, 2026-12-18): Hyprland hands
+// the plugin's listeners every key, motion, button and swipe BEFORE its own lock
+// handling, and once the lock is confirmed the overview is no longer drawn — an
+// overview or spread left open (or opened by a swipe at hyprlock) went on taking
+// the password's letters, `q` closed the window under an invisible mini, digits
+// moved desks. Locked: nothing opens, what is open folds, the input goes on.
+static bool sessionLocked() {
+    return g_pSessionLockManager && g_pSessionLockManager->isSessionLocked();
+}
+static void foldForLock() {
+    if (g_active)
+        closeOverview();
+    if (g_spreadActive)
+        closeSpread();
+}
 static void cancelGesture(); // a held drag or live resize let go, as Escape does (see its definition)
 static PHLWINDOW windowByAddr(const std::string& addrStr);
 static void healLostDrag(); // the live timer's: a drag the compositor dropped behind our back (see its definition)
@@ -1730,7 +1746,28 @@ class CUVTexElement : public IPassElement {
 // "all pixeled and super bright"). Taking the format and the description from
 // the screen keeps the copy exact either way. In SDR it is what it always was:
 // 8-bit, the screen's own sRGB. `false`: no framebuffer (the caller skips).
+// The largest side a capture may have: the GPU's own limit (asked once, the
+// capture's EGL context is current here).
+static double maxCaptureSide() {
+    static GLint side = 0;
+    if (side <= 0) {
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &side);
+        if (side <= 0)
+            side = 4096;
+    }
+    return side;
+}
+
 static bool prepCapture(const SP<Render::IFramebuffer>& fb, double w, double h, PHLMONITOR m) {
+    // A size Hyprland can allocate, always (the night audit, 2026-12-18):
+    // `IFramebuffer::alloc` asserts w > 0 && h > 0 and an incomplete
+    // framebuffer asserts too — both ABORT the compositor. A screen with no
+    // mode yet is 0x0 (a TV asleep at boot), a window pinched past the GPU's
+    // texture limit is too big, a NaN is neither. Kept within [1, the GPU's
+    // limit]; most callers draw into the buffer whatever this returns.
+    const double side = maxCaptureSide();
+    w = std::isfinite(w) ? std::clamp(w, 1.0, side) : 1.0;
+    h = std::isfinite(h) ? std::clamp(h, 1.0, side) : 1.0;
     const DRMFormat fmt = m && m->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888;
     if (!fb->isAllocated() || fb->m_size != Vector2D(w, h) || fb->m_drmFormat != fmt) {
         fb->release();
@@ -2901,6 +2938,8 @@ static void syncEasySpring() {
 }
 
 static void openSpread(PHLMONITOR m) {
+    if (sessionLocked())
+        return;
     if (g_spreadActive || g_active || stagedOn(m) || !m)
         return;
     syncEasySpring();
@@ -4299,6 +4338,11 @@ static void endRealResize() {
 // refocused, the dock revealed, topbar pills lit while the overview was open).
 // The first uncancelled motion after close re-focuses under the cursor.
 static void onMouseMove(Vector2D, Event::SCallbackInfo& info) {
+    if (sessionLocked()) { // the lock screen's input (see `sessionLocked`)
+        if (g_active || g_spreadActive)
+            foldForLock();
+        return;
+    }
     checkResizeDrag(); // resize-drag watch runs desktop-side too (cheap)
     checkPlaceDrag();
     if (g_spreadActive && !g_active) {
@@ -5682,6 +5726,11 @@ static void onMouseAxis(IPointer::SAxisEvent e, Event::SCallbackInfo& info) {
 // tile under the cursor, moving it to that workspace. All left-clicks are swallowed
 // so nothing leaks through to the desktop underneath.
 static void onMouseButton(IPointer::SButtonEvent e, Event::SCallbackInfo& info) {
+    if (sessionLocked()) { // the lock screen's input (see `sessionLocked`)
+        if (g_active || g_spreadActive)
+            foldForLock();
+        return;
+    }
     // Resize-drag watch: the press that starts a border resize is processed
     // by the compositor around our listener — check now AND shortly after,
     // so a click-and-hold shows the size before any movement.
@@ -7034,6 +7083,8 @@ static bool oursUp() {
 }
 
 static void toggle() {
+    if (sessionLocked())
+        return;
     // A game fills this screen: nothing opens over it (see gameHere).
     if (!oursUp() && gameHere()) {
         trace("toggle: a game has %s; nothing opens over it", g_gameScreen.c_str());
@@ -7191,6 +7242,11 @@ static bool   ownsSwipe(int fingers) {
 // compositor's workspace-swipe never engages underneath (a sideways 3/4-finger
 // swipe would drag the real workspaces behind the overview).
 static void onSwipeBegin(IPointer::SSwipeBeginEvent e, Event::SCallbackInfo& info) {
+    if (sessionLocked()) { // the lock screen's input (see `sessionLocked`)
+        if (g_active || g_spreadActive)
+            foldForLock();
+        return;
+    }
     // A game fills this screen: the whole gesture is nobody's — not the
     // overview's, not the desks', not Hyprland's (see gameHere).
     g_gameSwipe = (e.fingers == 3 || e.fingers == 4) && !oursUp() && gameHere();
@@ -7290,6 +7346,11 @@ static bool claimedSideways() {
 // A gesture that went SIDEWAYS first belongs to whoever owns that axis and is
 // latched away from all of this — see [`claimedSideways`].
 static void onSwipeUpdate(IPointer::SSwipeUpdateEvent e, Event::SCallbackInfo& info) {
+    if (sessionLocked()) { // the lock screen's input (see `sessionLocked`)
+        if (g_active || g_spreadActive)
+            foldForLock();
+        return;
+    }
     if (g_gameSwipe) {
         info.cancelled = true;
         return;
@@ -7435,6 +7496,11 @@ static void onSwipeUpdate(IPointer::SSwipeUpdateEvent e, Event::SCallbackInfo& i
 }
 
 static void onSwipeEnd(IPointer::SSwipeEndEvent, Event::SCallbackInfo& info) {
+    if (sessionLocked()) { // the lock screen's input (see `sessionLocked`)
+        if (g_active || g_spreadActive)
+            foldForLock();
+        return;
+    }
     if (g_gameSwipe) {
         g_gameSwipe   = false;
         info.cancelled = true;
@@ -8264,6 +8330,11 @@ static void onKey(IKeyboard::SKeyEvent e, Event::SCallbackInfo& info) {
     // opening Super+R happens before we're active).
     if (e.keycode == EVDEV_LMETA || e.keycode == EVDEV_RMETA) {
         g_superHeld = e.state == WL_KEYBOARD_KEY_STATE_PRESSED;
+        return;
+    }
+    if (sessionLocked()) { // the lock screen's input (see `sessionLocked`)
+        if (g_active || g_spreadActive)
+            foldForLock();
         return;
     }
     // Control keys are never ours: evdev 113 (KEY_MUTE) and up are volume,
@@ -9529,6 +9600,8 @@ static int luaStageReady(lua_State*) {
 //   spread up       → the overview (the same escalation as the second swipe)
 //   overview up     → close
 static int luaCycle(lua_State*) {
+    if (sessionLocked())
+        return 0;
     if (!oursUp() && gameHere()) {
         trace("cycle: a game has %s; nothing opens over it", g_gameScreen.c_str());
         return 0;
@@ -9678,6 +9751,12 @@ static int luaMoveSnapped(lua_State* L) {
     const char* a = lua_tostring(L, 1);
     const double x = lua_tonumber(L, 2);
     const double y = lua_tonumber(L, 3);
+    // (Finite numbers only: a NaN kept in the window's box later aborted the
+    // compositor in the spread's layout — the night audit, 2026-12-18.)
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        lua_pushnil(L);
+        return 1;
+    }
     const auto w = a && *a ? windowByAddr(a) : nullptr;
     const auto t = w && w->m_isMapped ? w->layoutTarget() : nullptr;
     if (!t) {
@@ -9706,6 +9785,16 @@ static int luaMoveSnapped(lua_State* L) {
 // resize").
 static int luaResizeSnapped(lua_State* L) {
     const char* a = lua_tostring(L, 1);
+    // (Finite numbers only, and a size no screen needs past 16384 logical px:
+    // a NaN kept in the window's box aborted the compositor in the spread's
+    // layout, a huge one made its captures too big for the GPU — the night
+    // audit, 2026-12-18.)
+    for (int i = 2; i <= 5; i++) {
+        if (!std::isfinite(lua_tonumber(L, i)))
+            return 0;
+    }
+    if (lua_tonumber(L, 4) > 16384 || lua_tonumber(L, 5) > 16384)
+        return 0;
     const auto  w = a && *a ? windowByAddr(a) : nullptr;
     const auto  t = w && w->m_isMapped ? w->layoutTarget() : nullptr;
     if (!t)

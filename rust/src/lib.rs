@@ -179,8 +179,11 @@ pub unsafe extern "C" fn waveview_needs_spread(wins: *const Rect, n: c_int) -> c
 fn clamp_into(r: &mut Rect, ax: f64, ay: f64, aw: f64, ah: f64) {
     // A rect wider than the area centres in it (the scale loop will shrink it
     // out of everyone's way eventually).
-    r.x = if r.w >= aw { ax + (aw - r.w) / 2.0 } else { r.x.clamp(ax, ax + aw - r.w) };
-    r.y = if r.h >= ah { ay + (ah - r.h) / 2.0 } else { r.y.clamp(ay, ay + ah - r.h) };
+    // (`max`/`min`, never `clamp`: `f64::clamp` PANICS on a NaN bound, and a
+    // panic leaving this `extern "C"` code aborts the compositor — a NaN size
+    // from a binding did, the night audit, 2026-12-18.)
+    r.x = if r.w >= aw { ax + (aw - r.w) / 2.0 } else { r.x.max(ax).min(ax + aw - r.w) };
+    r.y = if r.h >= ah { ay + (ah - r.h) / 2.0 } else { r.y.max(ay).min(ay + ah - r.h) };
 }
 
 /// The flock centres as ONE: after separation the whole group's bounding box
