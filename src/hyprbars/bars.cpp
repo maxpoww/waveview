@@ -113,6 +113,9 @@ namespace Bars {
         auto bar = makeUnique<CGolemBar>(window);
         g_pBarsState->bars.emplace_back(bar);
         bar->m_self = bar;
+        // (The browser's border, asked again now the bar knows itself — the
+        // constructor's ask is dropped: see refreshDecorationsLater.)
+        bar->syncFirefoxBorderNow();
         HyprlandAPI::addWindowDecoration(g_barsHandle, window, std::move(bar));
     }
 

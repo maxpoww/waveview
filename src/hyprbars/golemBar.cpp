@@ -435,6 +435,13 @@ void CGolemBar::refreshDecorationsLater() {
         return;
     if (m_refreshLock)
         return; // one pending refresh is enough for any burst of frames
+    // (Not before the bar knows itself: the constructor's border sync asked
+    // with `m_self` unset, the lambda below returned before letting go of the
+    // lock, and every later refresh of that bar did nothing — browser windows
+    // kept stock borders; the night audit, 2026-12-18. bars.cpp asks again
+    // once `m_self` is set.)
+    if (!m_self.valid())
+        return;
 
     // ⚠️ `valid()` + `get()`, NOT `lock()`: the bars are UNIQUE pointers, and
     // hyprutils marks unique-backed impls `lockable = false` — lock() on

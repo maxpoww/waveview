@@ -2139,13 +2139,30 @@ static SFit pageFit() {
     return f;
 }
 
-// Debug trace for the drag rounds (Max reproduces, we read the log):
-// appended to /tmp/waveview-trace.log, ms since plugin load.
-static void trace(const char* fmt, ...) {
+// Debug trace for the drag rounds (Max reproduces, we read the log): appended to
+// $XDG_RUNTIME_DIR/waveview-trace.log, ms since plugin load. In the user's own
+// tmpfs (never /tmp, which every user shares) and cut back to nothing past 4 MiB:
+// it grew without end, several lines a second with the overview up (the night
+// audit, 2026-12-18). Closed at unload (each reload had leaked it).
+static FILE* g_traceFile = nullptr;
+static void  trace(const char* fmt, ...) {
     // (A test compositor names its own file, so its lines never mix with the session's.)
-    static FILE* f = fopen(getenv("WAVEVIEW_TRACE") ? getenv("WAVEVIEW_TRACE") : "/tmp/waveview-trace.log", "a");
+    if (!g_traceFile) {
+        std::string path;
+        if (const char* t = getenv("WAVEVIEW_TRACE"))
+            path = t;
+        else if (const char* r = getenv("XDG_RUNTIME_DIR"))
+            path = std::string(r) + "/waveview-trace.log";
+        else
+            path = "/tmp/waveview-trace.log";
+        g_traceFile = fopen(path.c_str(), "a");
+    }
+    FILE* f = g_traceFile;
     if (!f)
         return;
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0 && st.st_size > 4 * 1024 * 1024 && ftruncate(fileno(f), 0) == 0)
+        fprintf(f, "(trace cut back at 4 MiB)\n");
     static const auto t0 = Time::steadyNow();
     fprintf(f, "%9.1f ", std::chrono::duration<double, std::milli>(Time::steadyNow() - t0).count());
     va_list ap;
@@ -9386,7 +9403,10 @@ static int captureDesksToDir(const std::string& wsCsv, int size, double tileAspe
             id = std::stoi(tok);
         } catch (...) { continue; }
         const auto ws = g_pCompositor->getWorkspaceByID((WORKSPACEID)id);
-        if (!ws)
+        // (A desk of the grid only: a special workspace — a negative id — was
+        // made invisible here with nothing to show it again while it stayed
+        // active; the night audit, 2026-12-18.)
+        if (!ws || id < 1 || ws->m_isSpecialWorkspace)
             continue;
         // The monitor comes from a window on the workspace, the way the window
         // capture takes it from the window itself: one monitor per pass, since a
@@ -10122,6 +10142,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
+    // (Both listeners let go here, as every other one: only their static
+    // destructors at dlclose did it — the night audit, 2026-12-18.)
+    g_axisListener.reset();
+    g_monitorAddedListener.reset();
+    if (g_traceFile) {
+        fclose(g_traceFile);
+        g_traceFile = nullptr;
+    }
     // The stage's rules for one screen are ours to take away: left behind, that
     // screen would keep the stage's inset with nothing to end it.
     if (!g_stageRuleKeys.empty()) {

@@ -561,6 +561,12 @@ class CGolemBar : public IHyprWindowDecoration {
     CGolemBar(PHLWINDOW);
     virtual ~CGolemBar();
 
+    /// The browser's border, set again once the bar knows itself (bars.cpp,
+    /// right after `m_self`): its own definition is with the private ones.
+    void     syncFirefoxBorderNow() {
+        syncFirefoxBorder();
+    }
+
     virtual SDecorationPositioningInfo getPositioningInfo();
     virtual void                       onPositioningReply(const SDecorationPositioningReply& reply);
     virtual void                       draw(PHLMONITOR, float const& a);
