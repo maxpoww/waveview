@@ -231,6 +231,7 @@ static CHyprSignalListener g_axisListener; // wheel while open scrolls the 3x6 g
 static CHyprSignalListener g_monitorAddedListener; // a screen arrives: its page word is learned (see PAGES)
 static CHyprSignalListener g_windowOpenListener; // gives each new window its (floating-only) titlebar — see src/hyprbars/
 static CHyprSignalListener g_windowDestroyListener; // a window dying while MINIMIZED must leave the dock (see PLUGIN_INIT)
+static CHyprSignalListener g_windowRulesListener;   // a window began or stopped floating, or became a dialog (see `noteWindowKind`)
 static CHyprSignalListener g_windowPinListener;     // a pin from anywhere (the OPTIONS pin pill, a keybind) repaints the title bar's pushpin
 static CHyprSignalListener g_windowTitleListener;   // a title change repaints the bar in the tile (dirty-driven capture)
 // 🔬 THE SWIPE-BOUNCE HUNT (Max, 2026-09-26: *"i swipe, it shows the content of
@@ -9977,6 +9978,45 @@ static int luaStageGaps(lua_State* L) {
     return 0;
 }
 
+// WHAT A WINDOW IS, TOLD TO WAVERUNNER (2.53). Two things Hyprland keeps to
+// itself and waverunner needs:
+//
+//  * A window BEGAN OR STOPPED FLOATING. The event socket says nothing of a
+//    float toggle (there is no `changefloatingmode` in this Hyprland), so the
+//    bar's state pill went on saying "tiled" over a floating window until the
+//    focus next moved, and Golem's STAGE fitted it only at its next layout
+//    poll (Max's Super+Z, 2026-12-26). But Hyprland re-evaluates the window's
+//    rules for it — `CWindowTarget::setFloating` → `propertiesChanged` →
+//    `window.updateRules`, emitted "for plugins" — so that is heard here,
+//    compared with what the window was, and told: `window-floated 0x… 1|0`.
+//  * A window is a DIALOG of another (it has a parent, or is modal). The
+//    clients list waverunner reads says nothing of a window's parent; its
+//    tags it does say, so such a window wears `golem-transient`. On the stage
+//    a dialog floats over the staged desk at its own size and does not count
+//    as one of the desk's windows (stage.rs, `plan_fit`). Set on the tag
+//    keeper directly, as the bars' `golem-square-top` is: nothing re-evaluates
+//    rules for it, so hearing `updateRules` cannot call itself.
+//
+// Nothing else is asked of the plugin for either; 2.52's contract stands.
+static constexpr const char*                  TRANSIENT_TAG = "golem-transient";
+static std::unordered_map<const void*, bool> g_floatSeen; // window -> whether it floated when last looked at
+static void                                   noteWindowKind(PHLWINDOW w, bool tell) {
+    if (!w || !w->m_isMapped)
+        return;
+    if (w->m_ruleApplicator) {
+        const bool transient = w->parent() || w->isModal();
+        if (transient != w->m_ruleApplicator->m_tagKeeper.isTagged(TRANSIENT_TAG, true))
+            w->m_ruleApplicator->m_tagKeeper.applyTag(std::string(transient ? "+" : "-") + TRANSIENT_TAG);
+    }
+    const bool floats      = w->m_isFloating;
+    const auto [it, fresh] = g_floatSeen.try_emplace(w.get(), floats);
+    if (fresh || it->second == floats)
+        return;
+    it->second = floats;
+    if (tell)
+        sendWaverunner(std::format("window-floated 0x{:x} {}\n", (uintptr_t)w.get(), floats ? 1 : 0));
+}
+
 // THE STAGE BORROWS A DESK (2.52). `hl.plugin.waveview.stage_desk(id,
 // "<screen>", show)` — desk `id` goes to `<screen>`, laid out there at once,
 // and NOTHING ELSE MOVES: the keyboard stays where it is, and a screen that was
@@ -10160,11 +10200,15 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         golemNavForget(w); // a new webapp window starts with no arrows (golemBar.cpp)
         Bars::onWindowOpen(w);
         watchWindowCommits(w);
+        noteWindowKind(w, false); // as it opens: what it is, nothing to tell yet
         if (w)
             markDirty(w->workspaceID());
     });
-    for (auto& w : g_pCompositor->m_windows) // the windows that were here before us
+    for (auto& w : g_pCompositor->m_windows) { // the windows that were here before us
         watchWindowCommits(w);
+        noteWindowKind(w, false);
+    }
+    g_windowRulesListener = Event::bus()->m_events.window.updateRules.listen([](PHLWINDOW w) { noteWindowKind(w, true); });
     g_windowPinListener = Event::bus()->m_events.window.pin.listen([](PHLWINDOW w) {
         // The bar draws its pushpin from the window's own state, so all a
         // pin from elsewhere needs is a repaint.
@@ -10186,6 +10230,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     // record must go, because Hyprland REUSES window pointer addresses.
     g_windowDestroyListener = Event::bus()->m_events.window.destroy.listen([](PHLWINDOW w) {
         unwatchWindow(w);
+        g_floatSeen.erase(w.get()); // (Hyprland hands the address out again)
         if (w)
             markDirty(w->workspaceID());
         const std::string addr = windowAddr(w);
@@ -10207,7 +10252,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.52"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.53"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -10275,6 +10320,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
     // flushed above.
     g_windowOpenListener.reset();
     g_windowDestroyListener.reset();
+    g_windowRulesListener.reset();
+    g_floatSeen.clear();
     g_windowPinListener.reset();
     g_windowTitleListener.reset();
     g_commitListeners.clear();
