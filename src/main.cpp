@@ -10072,9 +10072,14 @@ static int luaStageDesk(lua_State* L) {
         }
         deskToScreen(ws, to);
     }
-    if (show && to->m_activeWorkspace != ws)
-        to->changeWorkspace(ws, false, true, true);
+    // (2.54) Shown only once it IS on `<screen>`. A desk with no screen of
+    // its own (`from` null: its screen went, and nothing has carried it yet)
+    // is not moved above, and a move can be refused — and `changeWorkspace`
+    // was then called on `<screen>` for a desk that stood on another, or on
+    // none: that screen put on a desk that is not its own.
     const bool there = ws->m_monitor.lock() == to;
+    if (show && there && to->m_activeWorkspace != ws)
+        to->changeWorkspace(ws, false, true, true);
     trace("stage desk %lld -> %s (show=%d): %s", (long long)id, to->m_name.c_str(), (int)show, there ? "there" : "NOT there");
     lua_pushboolean(L, there);
     return 1;
@@ -10252,7 +10257,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.53"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.54"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
