@@ -9627,13 +9627,17 @@ static int luaStageReady(lua_State*) {
     return 0;
 }
 
-// `hl.plugin.waveview.cycle()` — the Mac's Mission Control key (F3). A strict
+// `hl.plugin.waveview.cycle()` — the Mac's Mission Control key (F3). A
 // three-press cycle (Max, 2026-09-29: "spread on the first touch, overview the
-// second time, close the third time"). Unlike the gesture's ladder (`spread`,
-// below), which skips the spread when nothing hides anything, and unlike
-// Super+R (`toggle`), whose next presses tour the places holding windows
-// before closing (see `g_toured`).
-//   closed          → the spread (the overview when the workspace has nothing to spread)
+// second time, close the third time"), unlike Super+R (`toggle`), whose next
+// presses tour the places holding windows before closing (see `g_toured`).
+// The first press is the spread only where the workspace HIDES something, as
+// the gesture's ladder decides it (`wsNeedsSpread`): it used to be the spread
+// wherever a window stood, and on the MacBook (Max, 2026-12-26) one window
+// answered the key with nothing at all — openSpread refuses a lone window —
+// and two tiled ones only went blurred, with the overview a second press away.
+//   closed          → the spread where windows hide one another or hang off the
+//                     screen; the overview otherwise (a lone window, a tiled desk)
 //   spread up       → the overview (the same escalation as the second swipe)
 //   overview up     → close
 static int luaCycle(lua_State*) {
@@ -9653,9 +9657,10 @@ static int luaCycle(lua_State*) {
     }
     if (!g_active) {
         const auto m = g_pCompositor->getMonitorFromCursor();
-        if (m && !spreadPopulation(m).empty()) {
+        if (m && wsNeedsSpread(m)) {
             openSpread(m);
-            return 0;
+            if (g_spreadActive) // (a spread that did not open leaves the key to the overview)
+                return 0;
         }
     }
     toggle();
