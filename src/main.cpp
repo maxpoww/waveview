@@ -9977,6 +9977,69 @@ static int luaStageGaps(lua_State* L) {
     return 0;
 }
 
+// THE STAGE BORROWS A DESK (2.52). `hl.plugin.waveview.stage_desk(id,
+// "<screen>", show)` — desk `id` goes to `<screen>`, laid out there at once,
+// and NOTHING ELSE MOVES: the keyboard stays where it is, and a screen that was
+// showing the desk shows an EMPTY one meanwhile — never another of its own
+// desks, never one taken from a third screen (`bringHere`'s "one desk
+// further" is for a desk the owner asked for; here the owner asked for
+// nothing on that screen, so nothing else may appear there). `show`: the desk
+// is put on show on `<screen>`, again without the keyboard — how a borrowed
+// desk goes back to being what its screen shows (the empty one it leaves goes
+// by itself). True when the desk is on `<screen>` afterwards.
+//
+// The whole contract with waverunner for another screen's desk on Golem's
+// STAGE (Max, 2026-12-26: "todas las ventanas (de todas las pantallas)"):
+// waverunner says which desk, where, and whether it is shown there; WHAT MUST
+// BE UNDONE — the desk's own screen, whether it was on show, where each
+// floating window of it stood — is waverunner's record, kept in its
+// breadcrumb (stage.rs, `Loan`), so a plugin reloaded mid-stage owes nothing.
+// A desk on show on the screen it leaves is the one case this must not be
+// called in from the stage's own screen with the keyboard on it: waverunner
+// puts that screen on a desk of its own first.
+static int luaStageDesk(lua_State* L) {
+    const int64_t     id   = (int64_t)lua_tointeger(L, 1);
+    const char* const name = lua_tostring(L, 2);
+    const bool        show = lua_toboolean(L, 3) != 0;
+    PHLMONITOR        to;
+    if (name && *name)
+        for (const auto& mon : g_pCompositor->m_monitors)
+            if (mon && mon->m_enabled && mon->m_name == name)
+                to = mon;
+    const auto ws = id >= 1 ? g_pCompositor->getWorkspaceByID(id) : nullptr;
+    if (!to || !ws || ws->m_isSpecialWorkspace) {
+        trace("stage desk %lld -> '%s': no such desk or screen", (long long)id, name ? name : "");
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const auto from = ws->m_monitor.lock();
+    if (from && from != to) {
+        if (from->m_activeWorkspace == ws) {
+            // The first desk nobody has (and no rule gives to another
+            // screen): made on the screen the borrowed one leaves, and put
+            // on show there BEFORE the move — a desk that is not on show
+            // moves without Hyprland choosing what its screen shows next.
+            const auto key = screenRuleKey(from);
+            int64_t    spare = 1;
+            for (; spare < 100000; ++spare) {
+                const auto bound = Config::workspaceRuleMgr()->getBoundMonitorStringForWS(std::to_string(spare));
+                if (!g_pCompositor->getWorkspaceByID(spare) && (bound.empty() || bound == key || bound == from->m_name))
+                    break;
+            }
+            if (const auto empty = g_pCompositor->createNewWorkspace(spare, from->m_id))
+                from->changeWorkspace(empty, false, true, true);
+            trace("stage desk %lld: %s shows the empty desk %lld meanwhile", (long long)id, from->m_name.c_str(), (long long)spare);
+        }
+        deskToScreen(ws, to);
+    }
+    if (show && to->m_activeWorkspace != ws)
+        to->changeWorkspace(ws, false, true, true);
+    const bool there = ws->m_monitor.lock() == to;
+    trace("stage desk %lld -> %s (show=%d): %s", (long long)id, to->m_name.c_str(), (int)show, there ? "there" : "NOT there");
+    lua_pushboolean(L, there);
+    return 1;
+}
+
 // `hl.plugin.waveview.card("0x…"|"*", true|false)` — waverunner says which
 // windows its card is on for; their title bars' card button shows it.
 static int luaCard(lua_State* L) {
@@ -10054,6 +10117,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addLuaFunction(handle, "waveview", "set_stage", luaSetStage);
     HyprlandAPI::addLuaFunction(handle, "waveview", "staged_here", luaStagedHere);
     HyprlandAPI::addLuaFunction(handle, "waveview", "stage_gaps", luaStageGaps);
+    HyprlandAPI::addLuaFunction(handle, "waveview", "stage_desk", luaStageDesk);
     HyprlandAPI::addLuaFunction(handle, "waveview", "card", luaCard);
     HyprlandAPI::addLuaFunction(handle, "waveview", "bars", luaBars);
     HyprlandAPI::addLuaFunction(handle, "waveview", "corners", luaCorners);
@@ -10143,7 +10207,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pEventLoopManager->addTimer(g_dockWatchTimer);
     // Bump on every behavior change: crash reports print this, and it's the
     // only way to tell a stale loaded .so from the freshly built one.
-    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.51"};
+    return {"waveview", "Live 3x3 workspace overview (Rust brain + C++ shim)", "max", "2.52"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
